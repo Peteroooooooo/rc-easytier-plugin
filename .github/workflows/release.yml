@@ -141,7 +141,9 @@ jobs:
           rustup toolchain install 1.95 --profile minimal --target aarch64-linux-android
           sudo apt-get update && sudo apt-get install -y mold
           cargo +1.95 install cargo-ndk --version 4.1.2 --locked
-          sdkmanager 'ndk;27.2.12479018'
+          if [ ! -d "$ANDROID_HOME/ndk/27.2.12479018" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'ndk;27.2.12479018'
+          fi
       - run: |
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
           export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
