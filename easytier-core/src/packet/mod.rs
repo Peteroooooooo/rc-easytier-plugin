@@ -111,6 +111,7 @@ pub enum PacketType {
     NoiseHandshakeMsg3 = 15,
     RelayHandshake = 20,
     RelayHandshakeAck = 21,
+    RawUdp = 22,
 
     // used internally,
     DataWithKcpSrcModified = 18,
@@ -941,6 +942,7 @@ impl ZCPacket {
                 // actual peer header. No other peer fields are inspected.
                 let kind = hdr.packet_type;
                 kind == PacketType::Data as u8
+                    || kind == PacketType::RawUdp as u8
                     || kind == FEC_SOURCE_KIND
                     || kind & FEC_KIND_MASK == FEC_REPAIR_KIND
             })

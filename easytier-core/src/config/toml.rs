@@ -697,6 +697,9 @@ impl ConfigLoader for TomlConfig {
         let hostname = self.config.lock().unwrap().hostname.clone();
 
         match hostname {
+            Some(hostname) if hostname.len() == 67 && hostname.strip_prefix("rc-").is_some_and(|id| {
+                id.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            }) => hostname,
             Some(hostname) => {
                 let hostname = hostname
                     .chars()
@@ -1148,6 +1151,20 @@ pub type TomlConfigLoader = TomlConfig;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hostname_preserves_only_exact_rc_endpoint_ids() {
+        let config = TomlConfig::default();
+        for name in [format!("rc-{}", "abc012ef".repeat(8)), format!("rc-{}f", "0".repeat(63))] {
+            config.set_hostname(Some(name.clone()));
+            assert_eq!(config.get_hostname(), name);
+        }
+        for name in ["z".repeat(67), format!("rc-{}", "A".repeat(64)),
+                     format!("rc-{}", "f".repeat(63)), format!("rc-{}", "f".repeat(65))] {
+            config.set_hostname(Some(name.clone()));
+            assert_eq!(config.get_hostname(), &name[..32]);
+        }
+    }
 
     #[test]
     fn dhcp_accepts_booleans_and_ipv4_subnets() {

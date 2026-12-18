@@ -183,6 +183,7 @@ impl CoreInstanceConfig {
         host: &CoreInstanceHostConfig,
     ) -> anyhow::Result<Self> {
         let flags = host.runtime_flags(config.get_flags());
+        anyhow::ensure!(!flags.use_smoltcp || host.smoltcp_available, "this build does not include the requested smoltcp stack");
         if flags.enable_udp_fec {
             let overhead = crate::packet::FEC_MAX_OVERHEAD as u32
                 + if flags.enable_encryption {

@@ -195,6 +195,7 @@ pub enum TrafficKind {
 
 pub fn traffic_kind(packet_type: u8) -> TrafficKind {
     if packet_type == PacketType::Data as u8
+        || packet_type == PacketType::RawUdp as u8
         || packet_type == PacketType::KcpSrc as u8
         || packet_type == PacketType::KcpDst as u8
         || packet_type == PacketType::QuicSrc as u8
@@ -377,6 +378,7 @@ mod tests {
     #[test]
     fn relay_limiter_classifies_only_data_packets() {
         for packet_type in [
+            PacketType::RawUdp,
             PacketType::Data,
             PacketType::KcpSrc,
             PacketType::KcpDst,

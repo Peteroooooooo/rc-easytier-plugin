@@ -187,6 +187,7 @@ mod tests {
         let check = |kind: PacketType| match kind {
             PacketType::Invalid
             | PacketType::Data
+            | PacketType::RawUdp
             | PacketType::HandShake
             | PacketType::RoutePacket
             | PacketType::Ping
@@ -211,6 +212,7 @@ mod tests {
         for kind in [
             PacketType::Invalid,
             PacketType::Data,
+            PacketType::RawUdp,
             PacketType::HandShake,
             PacketType::RoutePacket,
             PacketType::Ping,

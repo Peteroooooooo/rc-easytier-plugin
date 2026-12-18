@@ -1,6 +1,8 @@
 name: EasyTier Release
 
 on:
+  push:
+    tags: ["rc-plugin-v*"]
   workflow_dispatch:
     inputs:
       core_run_id:
@@ -32,6 +34,7 @@ permissions:
 
 jobs:
   release:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       -
@@ -105,3 +108,172 @@ jobs:
             ./zipped_assets/*
           token: ${{ secrets.GITHUB_TOKEN }}
           tag_name: ${{ inputs.version }}
+
+  plugin-windows:
+    if: github.event_name == 'push'
+    runs-on: windows-latest
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: arduino/setup-protoc@v3
+        with: {version: '32.1'}
+      - run: rustup toolchain install 1.95 --profile minimal
+      - run: cargo +1.95 test --locked -p rc-easytier --test room_bridge
+      - run: cargo +1.95 build --locked --release -p rc-easytier --bin rc-easytier
+      - run: python rc-easytier/tests/stdio.py target/release/rc-easytier.exe
+      - run: Compress-Archive -Path target/release/rc-easytier.exe,LICENSE,rc-easytier/README.md -DestinationPath rc-easytier-windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plugin-windows
+          path: |
+            rc-easytier-windows-x64.zip
+            target/release/rc-easytier.exe
+
+  plugin-android:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: arduino/setup-protoc@v3
+        with: {version: '32.1'}
+      - run: |
+          rustup toolchain install 1.95 --profile minimal --target aarch64-linux-android
+          sudo apt-get update && sudo apt-get install -y mold
+          cargo +1.95 install cargo-ndk --version 4.1.2 --locked
+          sdkmanager 'ndk;27.2.12479018'
+      - run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
+          export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+          export CARGO_PROFILE_RELEASE_PANIC=unwind
+          cargo +1.95 ndk -t arm64-v8a -P 29 build --locked --release -p rc-easytier --lib
+          so=target/aarch64-linux-android/release/librc_easytier.so
+          bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          "$bin/llvm-readelf" -lW "$so" | awk '/^  LOAD / {seen++; if ($NF != "0x4000") bad++} END {exit (!seen || bad)}'
+          "$bin/llvm-nm" -D --defined-only "$so" | awk '{print $NF}' | sort > actual
+          printf '%s\n' rc_et_ensure_forward rc_et_free_string rc_et_start rc_et_status_json rc_et_stop | diff - actual
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plugin-android
+          path: target/aarch64-linux-android/release/librc_easytier.so
+
+  plugin-release:
+    needs: [plugin-windows, plugin-android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: {name: plugin-windows, path: win}
+      - uses: actions/download-artifact@v4
+        with: {name: plugin-android, path: android}
+      - name: Package matching binaries and checksums
+        env:
+          CNB_REPO: peteroooooooo/rc-easytier-plugin
+        run: |
+          mkdir assets
+          cp win/target/release/rc-easytier.exe win/rc-easytier-windows-x64.zip android/librc_easytier.so assets/
+          python3 - <<'PY'
+          import hashlib,json,os,pathlib
+          root=pathlib.Path('assets')
+          tag=os.environ['GITHUB_REF_NAME']
+          gh_url=f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/{tag}/"
+          cnb_repo=os.environ.get('CNB_REPO','').strip()
+          cnb_url=f"https://cnb.cool/{cnb_repo}/-/releases/download/{tag}/" if cnb_repo else ""
+          manifest={'version':tag.removeprefix('rc-plugin-v'),'easytier_version':'2.7.1'}
+          for key,name in [('windows_x64','rc-easytier.exe'),('android_arm64','librc_easytier.so')]:
+              b=(root/name).read_bytes()
+              urls=([cnb_url+name] if cnb_url else [])+[gh_url+name]
+              manifest[key]={'url':gh_url+name,'urls':urls,'sha256':hashlib.sha256(b).hexdigest(),'size':len(b)}
+          (root/'manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
+          PY
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: assets/*
+          fail_on_unmatched_files: true
+      - name: Sync release to CNB mirror
+        env:
+          CNB_REPO: peteroooooooo/rc-easytier-plugin
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          node - <<'JS'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const cnbRepo = (process.env.CNB_REPO || '').trim();
+          const cnbToken = (process.env.CNB_TOKEN || '').trim();
+          const tag = (process.env.TAG || '').trim();
+          if (!cnbRepo || !cnbToken) {
+            console.log('Skipping CNB sync (CNB_REPO or CNB_TOKEN not set).');
+            process.exit(0);
+          }
+          async function cnbFetch(urlPath, opts = {}) {
+            const url = urlPath.startsWith('http') ? urlPath : `https://api.cnb.cool${urlPath}`;
+            const headers = {
+              Accept: 'application/vnd.cnb.api+json',
+              Authorization: `Bearer ${cnbToken}`,
+              ...(opts.headers || {}),
+            };
+            const res = await fetch(url, { ...opts, headers });
+            const text = await res.text();
+            if (!res.ok) {
+              const err = new Error(`CNB ${opts.method || 'GET'} ${url} -> ${res.status}: ${text}`);
+              err.status = res.status;
+              throw err;
+            }
+            return text ? JSON.parse(text) : null;
+          }
+          async function defaultBranch() {
+            const branches = await cnbFetch(`/${cnbRepo}/-/git/branches`);
+            if (!Array.isArray(branches) || branches.length === 0) {
+              throw new Error(`CNB repo ${cnbRepo} has no branches; initialize it with at least one commit`);
+            }
+            const names = branches.map((b) => b.name);
+            return names.includes('main') ? 'main' : names.includes('master') ? 'master' : names[0];
+          }
+          async function ensureRelease(relTag, branch, makeLatest) {
+            try {
+              return await cnbFetch(`/${cnbRepo}/-/releases/tags/${encodeURIComponent(relTag)}`);
+            } catch (e) {
+              if (e.status !== 404) throw e;
+            }
+            return await cnbFetch(`/${cnbRepo}/-/releases`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                tag_name: relTag,
+                name: relTag,
+                body: relTag === 'latest' ? 'Latest plugin manifest pointer' : `Release ${relTag}`,
+                target_commitish: branch,
+                make_latest: makeLatest ? 'true' : 'false',
+                draft: false,
+                prerelease: false,
+              }),
+            });
+          }
+          async function uploadAsset(releaseId, filePath, assetName) {
+            const data = fs.readFileSync(filePath);
+            const info = await cnbFetch(`/${cnbRepo}/-/releases/${releaseId}/asset-upload-url`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ asset_name: assetName, size: data.length, overwrite: true }),
+            });
+            const putRes = await fetch(info.upload_url, { method: 'PUT', body: data });
+            if (!putRes.ok) {
+              throw new Error(`PUT asset ${assetName} failed: ${putRes.status} ${await putRes.text()}`);
+            }
+            await cnbFetch(info.verify_url, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ ttl: 0 }),
+            });
+            console.log(`Uploaded ${assetName} (${data.length} bytes) to CNB release ${releaseId}`);
+          }
+          (async () => {
+            const branch = await defaultBranch();
+            const rel = await ensureRelease(tag, branch, true);
+            for (const name of fs.readdirSync('assets').sort()) {
+              await uploadAsset(rel.id, path.join('assets', name), name);
+            }
+            const latestRel = await ensureRelease('latest', branch, false);
+            await uploadAsset(latestRel.id, path.join('assets', 'manifest.json'), 'manifest.json');
+          })().catch((e) => { console.error(e); process.exit(1); });
+          JS

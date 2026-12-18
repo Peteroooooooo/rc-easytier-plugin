@@ -50,9 +50,12 @@ fn validate_snapshot(
     )?;
     require(
         PACKET_PROXY_AVAILABLE,
-        runtime
-            .proxy
-            .should_start(!core.routes.proxy_networks.is_empty()),
+        // In a packet-only build no_tun alone means there is no virtual NIC;
+        // it does not request an IP proxy. Never ignore an explicit proxy.
+        runtime.proxy.should_start(!core.routes.proxy_networks.is_empty())
+            && (PACKET_PROXY_AVAILABLE || !runtime.proxy.no_tun
+                || runtime.proxy.enable_exit_node || !core.routes.proxy_networks.is_empty()
+                || runtime.proxy.force_smoltcp),
         "packet proxy services",
     )?;
     require(

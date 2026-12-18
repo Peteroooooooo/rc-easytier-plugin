@@ -3123,6 +3123,12 @@ impl PeerPacketRouter {
         let from_peer_id = hdr.from_peer_id.get();
         let to_peer_id = hdr.to_peer_id.get();
         let packet_type = hdr.packet_type;
+        if packet_type == PacketType::RawUdp as u8
+            && (to_peer_id != self.my_peer_id
+                || ingress.peer_connection().is_none_or(|(sender, _)| sender != from_peer_id))
+        {
+            return;
+        }
         if to_peer_id != self.my_peer_id {
             if drop_relay_data {
                 let ingress_connection = ingress.peer_connection();
@@ -3581,6 +3587,21 @@ pub(crate) async fn send_msg_internal(
         None
     };
     let send_result = async {
+        // Never let a lost direct connection fall through to a relay, even
+        // if it vanished after the bridge resolved the destination.
+        if packet_type == PacketType::RawUdp as u8 {
+            let peer = peers.get_peer_by_id(dst_peer_id)
+                .ok_or(Error::PeerNoConnectionError(dst_peer_id))?;
+            let conns = peer.list_peer_conns().await;
+            if conns.is_empty() || conns.iter().any(|c| !c.tunnel.as_ref()
+                .is_some_and(|t| matches!(t.tunnel_type.as_str(), "udp" | "tcp")))
+                || !peers.list_route_infos().await.iter().any(|r| r.peer_id == dst_peer_id
+                    && r.cost == 1 && r.next_hop_peer_id == dst_peer_id)
+            {
+                return Err(Error::RouteError(None));
+            }
+            return peer.send_msg(msg).await;
+        }
         if let Some(gateway) = latency_first_gateway
             && (peers.has_peer(gateway) || foreign_network_client.has_next_hop(gateway))
         {

@@ -7825,6 +7825,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "rc-easytier"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "easytier",
+ "easytier-core",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "rcgen"
 version = "0.14.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"

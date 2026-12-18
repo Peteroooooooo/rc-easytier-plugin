@@ -658,6 +658,30 @@ where
     if consumed { None } else { Some(packet) }
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn raw_udp_leaves_capacity_for_control() {
+    use crate::packet::PacketType;
+    use super::packet::new_data_packet;
+    use futures::StreamExt as _;
+    let addr = SocketAddr::from(([127,0,0,1], 12001));
+    let key = UdpSessionKey::new(addr, 17);
+    let sessions = DashMap::new();
+    let mut rings = create_udp_session_rings();
+    sessions.insert(key, udp_session_registry_entry(&rings));
+    for (kind, count) in [(PacketType::RawUdp, UDP_SESSION_QUEUE_CAPACITY + 1), (PacketType::Ping, 1)] {
+        let mut packet = ZCPacket::new_with_payload(b"test");
+        packet.fill_peer_manager_hdr(1, 2, kind as u8);
+        for _ in 0..count {
+            assert!(dispatch_data_packet(&sessions, addr, 17, new_data_packet(17, packet.tunnel_payload()).unwrap(), Default::default()).is_ok());
+        }
+    }
+    for _ in 0..UDP_SESSION_QUEUE_CAPACITY - 4 {
+        assert_eq!(rings.session_recv_rx.next().await.unwrap().unwrap().payload()[8], PacketType::RawUdp as u8);
+    }
+    assert_eq!(rings.session_recv_rx.next().await.unwrap().unwrap().payload()[8], PacketType::Ping as u8);
+}
+
 pub(super) fn dispatch_data_packet(
     sessions: &UdpSessionRegistry,
     peer_addr: SocketAddr,
