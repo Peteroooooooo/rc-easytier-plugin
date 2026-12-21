@@ -17,6 +17,25 @@ fn reply_pipe() -> io::Result<std::fs::File> {
     }
     Ok(std::fs::File::from(pipe))
 }
+#[cfg(unix)]
+fn reply_pipe() -> io::Result<std::fs::File> {
+    use std::os::unix::io::FromRawFd;
+    unsafe extern "C" {
+        fn dup(oldfd: i32) -> i32;
+        fn dup2(oldfd: i32, newfd: i32) -> i32;
+        fn close(fd: i32) -> i32;
+    }
+    let fd = unsafe { dup(1) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { dup2(2, 1) } < 0 {
+        let err = io::Error::last_os_error();
+        unsafe { close(fd) };
+        return Err(err);
+    }
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
 fn main() -> Result<()> {
     if std::env::args().skip(1).collect::<Vec<_>>() != ["--stdio"] {
         anyhow::bail!("expected --stdio")
@@ -24,9 +43,9 @@ fn main() -> Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
     let mut engine = Engine::default();
     let mut input = io::stdin().lock();
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     let mut output = reply_pipe()?;
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, unix)))]
     let mut output = io::stdout().lock();
     let result = (|| -> Result<()> {
         loop {

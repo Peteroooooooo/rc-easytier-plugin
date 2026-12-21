@@ -159,20 +159,59 @@ jobs:
           name: plugin-android
           path: target/aarch64-linux-android/release/librc_easytier.so
 
+  plugin-linux:
+    if: github.event_name == 'push'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - key: linux-x64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - key: linux-arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.os }}
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: arduino/setup-protoc@v3
+        with: {version: '32.1'}
+      - run: |
+          sudo apt-get update && sudo apt-get install -y musl-tools
+          rustup toolchain install 1.95 --profile minimal --target ${{ matrix.target }}
+      - run: cargo +1.95 test --locked --target ${{ matrix.target }} -p rc-easytier --test room_bridge
+      - run: cargo +1.95 build --locked --release --target ${{ matrix.target }} -p rc-easytier --bin rc-easytier
+      - run: |
+          bin="target/${{ matrix.target }}/release/rc-easytier"
+          python3 rc-easytier/tests/stdio.py "$bin"
+          cp "$bin" "rc-easytier-${{ matrix.key }}"
+          tar -czf "rc-easytier-${{ matrix.key }}.tar.gz" -C "target/${{ matrix.target }}/release" rc-easytier -C "$GITHUB_WORKSPACE" LICENSE rc-easytier/README.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plugin-${{ matrix.key }}
+          path: |
+            rc-easytier-${{ matrix.key }}
+            rc-easytier-${{ matrix.key }}.tar.gz
+
   plugin-release:
-    needs: [plugin-windows, plugin-android]
+    needs: [plugin-windows, plugin-android, plugin-linux]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with: {name: plugin-windows, path: win}
       - uses: actions/download-artifact@v4
         with: {name: plugin-android, path: android}
+      - uses: actions/download-artifact@v4
+        with: {name: plugin-linux-x64, path: linux-x64}
+      - uses: actions/download-artifact@v4
+        with: {name: plugin-linux-arm64, path: linux-arm64}
       - name: Package matching binaries and checksums
         env:
           CNB_REPO: peteroooooooo/rc-easytier-plugin
         run: |
           mkdir assets
-          cp win/target/release/rc-easytier.exe win/rc-easytier-windows-x64.zip android/librc_easytier.so assets/
+          cp win/target/release/rc-easytier.exe win/rc-easytier-windows-x64.zip android/librc_easytier.so linux-x64/rc-easytier-linux-x64 linux-x64/rc-easytier-linux-x64.tar.gz linux-arm64/rc-easytier-linux-arm64 linux-arm64/rc-easytier-linux-arm64.tar.gz assets/
           python3 - <<'PY'
           import hashlib,json,os,pathlib
           root=pathlib.Path('assets')
@@ -181,7 +220,7 @@ jobs:
           cnb_repo=os.environ.get('CNB_REPO','').strip()
           cnb_url=f"https://cnb.cool/{cnb_repo}/-/releases/download/{tag}/" if cnb_repo else ""
           manifest={'version':tag.removeprefix('rc-plugin-v'),'easytier_version':'2.7.1'}
-          for key,name in [('windows_x64','rc-easytier.exe'),('android_arm64','librc_easytier.so')]:
+          for key,name in [('windows_x64','rc-easytier.exe'),('android_arm64','librc_easytier.so'),('linux_x64','rc-easytier-linux-x64'),('linux_arm64','rc-easytier-linux-arm64')]:
               b=(root/name).read_bytes()
               urls=([cnb_url+name] if cnb_url else [])+[gh_url+name]
               manifest[key]={'url':gh_url+name,'urls':urls,'sha256':hashlib.sha256(b).hexdigest(),'size':len(b)}
