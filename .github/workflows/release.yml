@@ -116,7 +116,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: arduino/setup-protoc@v3
-        with: {version: '32.1'}
+        with:
+          version: '32.1'
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
       - run: rustup toolchain install 1.95 --profile minimal
       - run: cargo +1.95 test --locked -p rc-easytier --test room_bridge
       - run: cargo +1.95 build --locked --release -p rc-easytier --bin rc-easytier
@@ -136,7 +138,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: arduino/setup-protoc@v3
-        with: {version: '32.1'}
+        with:
+          version: '32.1'
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
       - run: |
           rustup toolchain install 1.95 --profile minimal --target aarch64-linux-android
           sudo apt-get update && sudo apt-get install -y mold
@@ -176,7 +180,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: arduino/setup-protoc@v3
-        with: {version: '32.1'}
+        with:
+          version: '32.1'
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
       - run: |
           sudo apt-get update && sudo apt-get install -y musl-tools
           rustup toolchain install 1.95 --profile minimal --target ${{ matrix.target }}
