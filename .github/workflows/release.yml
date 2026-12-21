@@ -225,6 +225,8 @@ jobs:
       - run: cargo +1.95 build --locked --release --target ${{ matrix.target }} -p rc-easytier --bin rc-easytier
       - run: |
           bin="target/${{ matrix.target }}/release/rc-easytier"
+          codesign --force --sign - "$bin"
+          codesign --verify --verbose=2 "$bin"
           python3 rc-easytier/tests/stdio.py "$bin"
           cp "$bin" "rc-easytier-${{ matrix.key }}"
           tar -czf "rc-easytier-${{ matrix.key }}.tar.gz" -C "target/${{ matrix.target }}/release" rc-easytier -C "$GITHUB_WORKSPACE" LICENSE rc-easytier/README.md
