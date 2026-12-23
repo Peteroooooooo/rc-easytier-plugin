@@ -23,9 +23,15 @@ pub(crate) fn runtime_core_host_config() -> CoreInstanceHostConfig {
     CoreInstanceHostConfig {
         hostname_fallback: (!hostname.is_empty()).then_some(hostname),
         host_routing: HostRoutingPolicy {
-            local_exit_node_fallback: cfg!(target_env = "ohos"),
+            local_exit_node_fallback: cfg!(all(
+                target_env = "ohos",
+                any(feature = "kcp", feature = "quic", feature = "icmp-proxy")
+            )),
         },
-        force_exit_node: cfg!(target_env = "ohos"),
+        force_exit_node: cfg!(all(
+            target_env = "ohos",
+            any(feature = "kcp", feature = "quic", feature = "icmp-proxy")
+        )),
         allow_interface_bind: !cfg!(any(
             target_os = "android",
             target_os = "ios",

@@ -184,13 +184,29 @@ impl Room {
 #[derive(Default)]
 pub struct Engine {
     room: Option<Room>,
-    error: Option<&'static str>,
+    error: Option<String>,
 }
 impl Engine {
+    pub fn set_error(&mut self, msg: String) {
+        self.error = Some(msg);
+    }
     pub async fn start(&mut self, c: Config) -> Result<()> {
         self.stop().await?;
-        self.error = Some("room start failed");
-        let room = Room::open(c.native()?, c.host_udp_port).await?;
+        self.error = Some("room start failed".to_owned());
+        let native_cfg = match c.native() {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                self.error = Some(format!("config: {e:#}"));
+                return Err(e);
+            }
+        };
+        let room = match Room::open(native_cfg, c.host_udp_port).await {
+            Ok(room) => room,
+            Err(e) => {
+                self.error = Some(format!("open: {e:#}"));
+                return Err(e);
+            }
+        };
         self.room = Some(room);
         self.error = None;
         Ok(())

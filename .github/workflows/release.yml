@@ -163,6 +163,54 @@ jobs:
           name: plugin-android
           path: target/aarch64-linux-android/release/librc_easytier.so
 
+  plugin-ohos:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: arduino/setup-protoc@v3
+        with:
+          version: '32.1'
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Set up HarmonyOS
+        uses: ErBWs/setup-ohos@v1
+      - run: |
+          set -euo pipefail
+          rustup toolchain install 1.95 --profile minimal --target aarch64-unknown-linux-ohos
+          sudo apt-get update && sudo apt-get install -qqy pkg-config
+          sudo mkdir -p "$OHOS_NDK_HOME/native/llvm"
+          sudo tee "$OHOS_NDK_HOME/native/llvm/aarch64-unknown-linux-ohos-clang.sh" >/dev/null <<'EOF'
+          #!/bin/sh
+          exec "$OHOS_NDK_HOME/native/llvm/bin/clang" \
+            -target aarch64-linux-ohos \
+            --sysroot="$OHOS_NDK_HOME/native/sysroot" \
+            -D__MUSL__ "$@"
+          EOF
+          sudo chmod +x "$OHOS_NDK_HOME/native/llvm/aarch64-unknown-linux-ohos-clang.sh"
+      - run: |
+          set -euo pipefail
+          export CARGO_PROFILE_RELEASE_PANIC=unwind
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_OHOS_LINKER="$OHOS_NDK_HOME/native/llvm/aarch64-unknown-linux-ohos-clang.sh"
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_OHOS_AR="$OHOS_NDK_HOME/native/llvm/bin/llvm-ar"
+          export CC_aarch64_unknown_linux_ohos="$OHOS_NDK_HOME/native/llvm/aarch64-unknown-linux-ohos-clang.sh"
+          export AR_aarch64_unknown_linux_ohos="$OHOS_NDK_HOME/native/llvm/bin/llvm-ar"
+          export PKG_CONFIG_PATH="$OHOS_NDK_HOME/native/sysroot/usr/lib/pkgconfig:$OHOS_NDK_HOME/native/sysroot/usr/local/lib/pkgconfig"
+          export PKG_CONFIG_LIBDIR="$OHOS_NDK_HOME/native/sysroot/usr/lib:$OHOS_NDK_HOME/native/sysroot/usr/local/lib"
+          export PKG_CONFIG_SYSROOT_DIR="$OHOS_NDK_HOME/native/sysroot"
+          cargo +1.95 build --locked --release -p rc-easytier --lib --target aarch64-unknown-linux-ohos
+          so=target/aarch64-unknown-linux-ohos/release/librc_easytier.so
+          bin="$OHOS_NDK_HOME/native/llvm/bin"
+          "$bin/llvm-strip" --strip-unneeded "$so"
+          "$bin/llvm-readelf" -h "$so" | grep -q 'Machine:.*AArch64'
+          "$bin/llvm-nm" -D --defined-only "$so" | awk '{print $NF}' | sort > actual
+          printf '%s\n' rc_et_ensure_forward rc_et_free_string rc_et_start rc_et_status_json rc_et_stop | diff - actual
+          cp "$so" librc_easytier-ohos-arm64.so
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plugin-ohos
+          path: librc_easytier-ohos-arm64.so
+
   plugin-linux:
     if: github.event_name == 'push'
     strategy:
@@ -238,13 +286,15 @@ jobs:
             rc-easytier-${{ matrix.key }}.tar.gz
 
   plugin-release:
-    needs: [plugin-windows, plugin-android, plugin-linux, plugin-macos]
+    needs: [plugin-windows, plugin-android, plugin-ohos, plugin-linux, plugin-macos]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with: {name: plugin-windows, path: win}
       - uses: actions/download-artifact@v4
         with: {name: plugin-android, path: android}
+      - uses: actions/download-artifact@v4
+        with: {name: plugin-ohos, path: ohos}
       - uses: actions/download-artifact@v4
         with: {name: plugin-linux-x64, path: linux-x64}
       - uses: actions/download-artifact@v4
@@ -258,7 +308,7 @@ jobs:
           CNB_REPO: peteroooooooo/rc-easytier-plugin
         run: |
           mkdir assets
-          cp win/target/release/rc-easytier.exe win/rc-easytier-windows-x64.zip android/librc_easytier.so linux-x64/rc-easytier-linux-x64 linux-x64/rc-easytier-linux-x64.tar.gz linux-arm64/rc-easytier-linux-arm64 linux-arm64/rc-easytier-linux-arm64.tar.gz macos-x64/rc-easytier-macos-x64 macos-x64/rc-easytier-macos-x64.tar.gz macos-arm64/rc-easytier-macos-arm64 macos-arm64/rc-easytier-macos-arm64.tar.gz assets/
+          cp win/target/release/rc-easytier.exe win/rc-easytier-windows-x64.zip android/librc_easytier.so ohos/librc_easytier-ohos-arm64.so linux-x64/rc-easytier-linux-x64 linux-x64/rc-easytier-linux-x64.tar.gz linux-arm64/rc-easytier-linux-arm64 linux-arm64/rc-easytier-linux-arm64.tar.gz macos-x64/rc-easytier-macos-x64 macos-x64/rc-easytier-macos-x64.tar.gz macos-arm64/rc-easytier-macos-arm64 macos-arm64/rc-easytier-macos-arm64.tar.gz assets/
           python3 - <<'PY'
           import hashlib,json,os,pathlib
           root=pathlib.Path('assets')
@@ -267,7 +317,7 @@ jobs:
           cnb_repo=os.environ.get('CNB_REPO','').strip()
           cnb_url=f"https://cnb.cool/{cnb_repo}/-/releases/download/{tag}/" if cnb_repo else ""
           manifest={'version':tag.removeprefix('rc-plugin-v'),'easytier_version':'2.7.1'}
-          for key,name in [('windows_x64','rc-easytier.exe'),('android_arm64','librc_easytier.so'),('linux_x64','rc-easytier-linux-x64'),('linux_arm64','rc-easytier-linux-arm64'),('macos_x64','rc-easytier-macos-x64'),('macos_arm64','rc-easytier-macos-arm64')]:
+          for key,name in [('windows_x64','rc-easytier.exe'),('android_arm64','librc_easytier.so'),('ohos_arm64','librc_easytier-ohos-arm64.so'),('linux_x64','rc-easytier-linux-x64'),('linux_arm64','rc-easytier-linux-arm64'),('macos_x64','rc-easytier-macos-x64'),('macos_arm64','rc-easytier-macos-arm64')]:
               b=(root/name).read_bytes()
               urls=([cnb_url+name] if cnb_url else [])+[gh_url+name]
               manifest[key]={'url':gh_url+name,'urls':urls,'sha256':hashlib.sha256(b).hexdigest(),'size':len(b)}

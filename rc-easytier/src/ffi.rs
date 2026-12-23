@@ -31,8 +31,24 @@ pub unsafe extern "C" fn rc_et_start(config_json: *const c_char) -> i32 {
     guarded(-1, || {
         let (rt, state) = &*STATE;
         let mut e = state.lock().ok()?;
-        let c: Config = serde_json::from_str(unsafe { string(config_json) }?).ok()?;
-        rt.block_on(e.start(c)).ok().map(|_| 0)
+        let Some(raw) = (unsafe { string(config_json) }) else {
+            e.set_error("invalid utf8 config".to_owned());
+            return Some(-1);
+        };
+        let c: Config = match serde_json::from_str(raw) {
+            Ok(c) => c,
+            Err(err) => {
+                e.set_error(format!("json: {err}"));
+                return Some(-1);
+            }
+        };
+        match rt.block_on(e.start(c)) {
+            Ok(()) => Some(0),
+            Err(err) => {
+                e.set_error(format!("{err:#}"));
+                Some(-1)
+            }
+        }
     })
 }
 #[unsafe(no_mangle)]
