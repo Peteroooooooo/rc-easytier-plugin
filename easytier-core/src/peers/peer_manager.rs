@@ -3594,7 +3594,7 @@ pub(crate) async fn send_msg_internal(
                 .ok_or(Error::PeerNoConnectionError(dst_peer_id))?;
             let conns = peer.list_peer_conns().await;
             if conns.is_empty() || conns.iter().any(|c| !c.tunnel.as_ref()
-                .is_some_and(|t| matches!(t.tunnel_type.as_str(), "udp" | "tcp")))
+                .is_some_and(|t| matches!(t.tunnel_type.as_str(), "udp" | "tcp" | "ws" | "wss" | "wg" | "quic")))
                 || !peers.list_route_infos().await.iter().any(|r| r.peer_id == dst_peer_id
                     && r.cost == 1 && r.next_hop_peer_id == dst_peer_id)
             {

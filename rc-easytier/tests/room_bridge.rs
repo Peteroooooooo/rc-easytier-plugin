@@ -139,6 +139,22 @@ async fn direct_tcp() {
     exercise("tcp").await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_ws() {
+    exercise("ws").await
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_wss() {
+    exercise("wss").await
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_wg() {
+    exercise("wg").await
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_quic() {
+    exercise("quic").await
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multi_hop_never_forwards() {
     for relay in [false, true] {
         let (h, v) = (udp().await, udp().await);
