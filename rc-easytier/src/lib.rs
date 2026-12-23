@@ -56,12 +56,16 @@ impl Config {
         let mut peers = Vec::new();
         for peer in &self.peers {
             let uri = url::Url::parse(peer).map_err(|_| anyhow!("invalid peer address"))?;
+            let is_ws = matches!(uri.scheme(), "ws" | "wss");
             ensure!(
-                matches!(uri.scheme(), "udp" | "tcp")
+                matches!(uri.scheme(), "tcp" | "udp" | "ws" | "wss" | "wg" | "quic")
                     && uri.host().is_some()
-                    && uri.port().is_some()
+                    && uri.port_or_known_default().is_some_and(|p| p != 0)
                     && uri.username().is_empty()
-                    && uri.password().is_none(),
+                    && uri.password().is_none()
+                    && uri.query().is_none()
+                    && uri.fragment().is_none()
+                    && (is_ws || uri.path().is_empty()),
                 "invalid peer address"
             );
             peers.push(PeerConfig {
@@ -146,9 +150,12 @@ impl Room {
             {
                 let conns = peer.list_peer_conns().await;
                 conn = conns.into_iter().find(|c| {
-                    c.tunnel
-                        .as_ref()
-                        .is_some_and(|t| matches!(t.tunnel_type.as_str(), "udp" | "tcp"))
+                    c.tunnel.as_ref().is_some_and(|t| {
+                        matches!(
+                            t.tunnel_type.as_str(),
+                            "tcp" | "udp" | "ws" | "wss" | "wg" | "quic"
+                        )
+                    })
                 });
             }
             // An empty RTT window is reported as zero by EasyTier. Loss also
@@ -206,6 +213,74 @@ impl Engine {
         match &self.room {
             Some(r) => r.status().await,
             None => Ok(json!({"running":false,"error":self.error,"self_peer_id":null,"peers":[]})),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config_with_peers(peers: &[&str]) -> Config {
+        Config {
+            room_name: "test-room".into(),
+            room_secret: "test-secret".into(),
+            hostname: format!("rc-{:064x}", 1u32),
+            peers: peers.iter().map(|s| (*s).into()).collect(),
+            host_udp_port: None,
+            allow_relay: false,
+        }
+    }
+
+    #[test]
+    fn native_accepts_all_six_peer_protocols() {
+        let peers = [
+            "tcp://example.com:11010",
+            "udp://127.0.0.1:11010",
+            "ws://example.com:11011",
+            "ws://example.com:80",
+            "ws://example.com",
+            "wss://example.com:443/easytier",
+            "wss://example.com/easytier",
+            "wg://example.com:11011",
+            "quic://[::1]:11012",
+        ];
+        let native = config_with_peers(&peers).native().unwrap();
+        assert_eq!(native.get_peers().len(), peers.len());
+    }
+
+    #[test]
+    fn native_rejects_invalid_peer_uris() {
+        let invalid = [
+            "http://example.com:80",
+            "https://example.com:443",
+            "ftp://example.com:21",
+            "faketcp://example.com:11013",
+            "tcp://example.com",
+            "udp://example.com",
+            "wg://example.com",
+            "quic://example.com",
+            "tcp://example.com:0",
+            "udp://example.com:0",
+            "ws://example.com:0",
+            "wss://example.com:0",
+            "wg://example.com:0",
+            "quic://example.com:0",
+            "tcp://user@example.com:11010",
+            "wss://user:pass@example.com:443",
+            "wss://example.com:443/ws?token=1",
+            "tcp://example.com:11010#frag",
+            "tcp://example.com:11010/path",
+            "udp://example.com:11010/",
+            "wg://example.com:11011/path",
+            "quic://example.com:11012/path",
+            "tcp://:11010",
+        ];
+        for peer in invalid {
+            assert!(
+                config_with_peers(&[peer]).native().is_err(),
+                "expected peer URI to be rejected: {peer}"
+            );
         }
     }
 }
