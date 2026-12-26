@@ -150,12 +150,14 @@ jobs:
           fi
       - run: |
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
-          export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+          # API 29 needs Android's RELR tags alongside the packed relative relocations.
+          export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384,--pack-dyn-relocs=relr,--use-android-relr-tags"
           export CARGO_PROFILE_RELEASE_PANIC=unwind
           cargo +1.95 ndk -t arm64-v8a -P 29 build --locked --release -p rc-easytier --lib
           so=target/aarch64-linux-android/release/librc_easytier.so
           bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           "$bin/llvm-readelf" -lW "$so" | awk '/^  LOAD / {seen++; if ($NF != "0x4000") bad++} END {exit (!seen || bad)}'
+          "$bin/llvm-readelf" -dW "$so" | grep 'ANDROID_RELR)'
           "$bin/llvm-nm" -D --defined-only "$so" | awk '{print $NF}' | sort > actual
           printf '%s\n' rc_et_ensure_forward rc_et_free_string rc_et_start rc_et_status_json rc_et_stop | diff - actual
       - uses: actions/upload-artifact@v4
@@ -310,17 +312,24 @@ jobs:
           mkdir assets
           cp win/target/release/rc-easytier.exe win/rc-easytier-windows-x64.zip android/librc_easytier.so ohos/librc_easytier-ohos-arm64.so linux-x64/rc-easytier-linux-x64 linux-x64/rc-easytier-linux-x64.tar.gz linux-arm64/rc-easytier-linux-arm64 linux-arm64/rc-easytier-linux-arm64.tar.gz macos-x64/rc-easytier-macos-x64 macos-x64/rc-easytier-macos-x64.tar.gz macos-arm64/rc-easytier-macos-arm64 macos-arm64/rc-easytier-macos-arm64.tar.gz assets/
           python3 - <<'PY'
-          import hashlib,json,os,pathlib
+          import gzip,hashlib,json,os,pathlib
           root=pathlib.Path('assets')
           tag=os.environ['GITHUB_REF_NAME']
           gh_url=f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/{tag}/"
           cnb_repo=os.environ.get('CNB_REPO','').strip()
           cnb_url=f"https://cnb.cool/{cnb_repo}/-/releases/download/{tag}/" if cnb_repo else ""
+          def download_urls(name):
+              return ([cnb_url+name] if cnb_url else []) + [gh_url+name]
+
           manifest={'version':tag.removeprefix('rc-plugin-v'),'easytier_version':'2.7.1'}
           for key,name in [('windows_x64','rc-easytier.exe'),('android_arm64','librc_easytier.so'),('ohos_arm64','librc_easytier-ohos-arm64.so'),('linux_x64','rc-easytier-linux-x64'),('linux_arm64','rc-easytier-linux-arm64'),('macos_x64','rc-easytier-macos-x64'),('macos_arm64','rc-easytier-macos-arm64')]:
               b=(root/name).read_bytes()
-              urls=([cnb_url+name] if cnb_url else [])+[gh_url+name]
-              manifest[key]={'url':gh_url+name,'urls':urls,'sha256':hashlib.sha256(b).hexdigest(),'size':len(b)}
+              manifest[key]={'url':gh_url+name,'urls':download_urls(name),'sha256':hashlib.sha256(b).hexdigest(),'size':len(b)}
+              if key == 'android_arm64':
+                  # Both encodings use the original library's size and SHA-256.
+                  compressed = name + '.gz'
+                  (root/compressed).write_bytes(gzip.compress(b, compresslevel=9, mtime=0))
+                  manifest[key]['gzip_urls'] = download_urls(compressed)
           (root/'manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
           PY
       - uses: softprops/action-gh-release@v2

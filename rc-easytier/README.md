@@ -8,4 +8,6 @@ A hostname is `rc-` plus the full 64 lowercase hex digits of the endpoint ID. Th
 
 The EasyTier native code is distributed under its [LGPL-3.0 license](../LICENSE); the LGPL incorporates GPL-3.0 terms. Preserve license and copyright notices, corresponding source and the ability to replace/relink the library when redistributing. Consult upstream component notices for any additional terms. The optional plugin is separate from the remote-control application.
 
-Build with Rust 1.95. For Android use NDK 27.2.12479018, cargo-ndk, API 29, `CARGO_PROFILE_RELEASE_PANIC=unwind` for C ABI error containment, and `RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"`. The tag workflow verifies ELF LOAD alignment and exported symbols before packaging. Runtime and field testing are separate from those artifact checks.
+Build with Rust 1.95. For Android use NDK 27.2.12479018, cargo-ndk, API 29, `CARGO_PROFILE_RELEASE_PANIC=unwind` for C ABI error containment, and `RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384,--pack-dyn-relocs=relr,--use-android-relr-tags"`. The tag workflow verifies ELF LOAD alignment, Android RELR tags and exported symbols before packaging. Runtime and field testing are separate from those artifact checks.
+
+The optional `android_arm64.gzip_urls` mirrors serve a gzip stream. Verify the decompressed library against the same `size` and `sha256` as the raw `urls` and `url` assets.
