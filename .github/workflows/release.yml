@@ -111,8 +111,10 @@ jobs:
 
   plugin-windows:
     if: github.event_name == 'push'
-    runs-on: windows-latest
+    runs-on: [self-hosted, Windows, X64, rc-easytier-windows]
     permissions: {contents: read}
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}\..\cargo-target
     steps:
       - uses: actions/checkout@v5
       - uses: arduino/setup-protoc@v3
@@ -121,8 +123,14 @@ jobs:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
       - run: rustup toolchain install 1.95 --profile minimal
       - run: cargo +1.95 build --locked --release -p rc-easytier --bin rc-easytier
-      - run: python rc-easytier/tests/stdio.py target/release/rc-easytier.exe
-      - run: Compress-Archive -Path target/release/rc-easytier.exe,LICENSE,rc-easytier/README.md -DestinationPath rc-easytier-windows-x64.zip
+      - run: |
+          New-Item -ItemType Directory -Force -Path target\release | Out-Null
+          Copy-Item -Force -LiteralPath "$env:CARGO_TARGET_DIR\release\rc-easytier.exe" -Destination target\release\rc-easytier.exe
+          $py = (Get-Command python -All -ErrorAction SilentlyContinue | Where-Object { $_.Source -notlike '*\WindowsApps\*' } | Select-Object -First 1).Source
+          if (-not $py) { $py = 'python' }
+          & $py rc-easytier/tests/stdio.py target/release/rc-easytier.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - run: Compress-Archive -Force -Path target/release/rc-easytier.exe,LICENSE,rc-easytier/README.md -DestinationPath rc-easytier-windows-x64.zip
       - uses: actions/upload-artifact@v4
         with:
           name: plugin-windows
