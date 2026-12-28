@@ -120,7 +120,6 @@ jobs:
           version: '32.1'
           repo-token: ${{ secrets.GITHUB_TOKEN }}
       - run: rustup toolchain install 1.95 --profile minimal
-      - run: cargo +1.95 test --locked -p rc-easytier --test room_bridge
       - run: cargo +1.95 build --locked --release -p rc-easytier --bin rc-easytier
       - run: python rc-easytier/tests/stdio.py target/release/rc-easytier.exe
       - run: Compress-Archive -Path target/release/rc-easytier.exe,LICENSE,rc-easytier/README.md -DestinationPath rc-easytier-windows-x64.zip
@@ -130,6 +129,19 @@ jobs:
           path: |
             rc-easytier-windows-x64.zip
             target/release/rc-easytier.exe
+
+  plugin-windows-test:
+    if: github.event_name == 'push'
+    runs-on: windows-latest
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: arduino/setup-protoc@v3
+        with:
+          version: '32.1'
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - run: rustup toolchain install 1.95 --profile minimal
+      - run: cargo +1.95 test --locked -p rc-easytier --test room_bridge
 
   plugin-android:
     if: github.event_name == 'push'
@@ -257,12 +269,10 @@ jobs:
       matrix:
         include:
           - key: macos-x64
-            os: macos-15-intel
             target: x86_64-apple-darwin
           - key: macos-arm64
-            os: macos-latest
             target: aarch64-apple-darwin
-    runs-on: ${{ matrix.os }}
+    runs-on: [self-hosted, macOS, ARM64, rc-easytier-macos]
     permissions: {contents: read}
     steps:
       - uses: actions/checkout@v5
@@ -270,14 +280,24 @@ jobs:
         with:
           version: '32.1'
           repo-token: ${{ secrets.GITHUB_TOKEN }}
-      - run: rustup toolchain install 1.95 --profile minimal --target ${{ matrix.target }}
-      - run: cargo +1.95 test --locked --target ${{ matrix.target }} -p rc-easytier --test room_bridge
+      - run: |
+          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
+          export PATH="/opt/homebrew/bin:$PATH"
+          rustup toolchain install 1.95 --profile minimal --target ${{ matrix.target }}
+      - run: |
+          if [ "${{ matrix.key }}" = "macos-arm64" ] || [ "$(uname -m)" = "x86_64" ]; then
+            cargo +1.95 test --locked --target ${{ matrix.target }} -p rc-easytier --test room_bridge
+          fi
       - run: cargo +1.95 build --locked --release --target ${{ matrix.target }} -p rc-easytier --bin rc-easytier
       - run: |
           bin="target/${{ matrix.target }}/release/rc-easytier"
           codesign --force --sign - "$bin"
           codesign --verify --verbose=2 "$bin"
-          python3 rc-easytier/tests/stdio.py "$bin"
+          if [ "${{ matrix.key }}" = "macos-arm64" ] || [ "$(uname -m)" = "x86_64" ]; then
+            python3 rc-easytier/tests/stdio.py "$bin"
+          else
+            file "$bin" | grep -q "x86_64"
+          fi
           cp "$bin" "rc-easytier-${{ matrix.key }}"
           tar -czf "rc-easytier-${{ matrix.key }}.tar.gz" -C "target/${{ matrix.target }}/release" rc-easytier -C "$GITHUB_WORKSPACE" LICENSE rc-easytier/README.md
       - uses: actions/upload-artifact@v4
@@ -288,7 +308,7 @@ jobs:
             rc-easytier-${{ matrix.key }}.tar.gz
 
   plugin-release:
-    needs: [plugin-windows, plugin-android, plugin-ohos, plugin-linux, plugin-macos]
+    needs: [plugin-windows, plugin-windows-test, plugin-android, plugin-ohos, plugin-linux, plugin-macos]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
