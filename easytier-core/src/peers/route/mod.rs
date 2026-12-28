@@ -117,6 +117,10 @@ pub trait Route {
         self.get_next_hop(peer_id).await
     }
 
+    fn is_one_hop_to(&self, _id: PeerId) -> bool {
+        false
+    }
+
     async fn list_routes(&self) -> Vec<CoreRoute>;
 
     // TODO: rewrite route management, remove this

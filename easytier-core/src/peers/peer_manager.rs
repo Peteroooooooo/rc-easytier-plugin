@@ -751,6 +751,11 @@ pub(crate) struct PeerManagerTrafficCounters {
     pub compress_tx_bytes_after: CounterHandle,
 }
 
+pub enum DirectPeerKey<'a> {
+    Hostname(&'a str),
+    Id(PeerId),
+}
+
 pub struct PeerManagerCore {
     my_peer_id: PeerId,
     tasks: Mutex<JoinSet<()>>,
@@ -1284,6 +1289,22 @@ impl PeerManagerCore {
                 },
             ),
         }
+    }
+
+    /// A reachable, unambiguous hostname with a live one-hop connection.
+    pub fn unique_direct_peer(
+        &self,
+        key: DirectPeerKey<'_>,
+        accept: impl FnOnce(&str) -> bool,
+    ) -> Option<PeerId> {
+        let id = self
+            .route_algo_inst
+            .ospf_route()?
+            .unique_direct_peer(key, accept)?;
+        self.get_peer_map()
+            .get_peer_by_id(id)?
+            .has_live_conns()
+            .then_some(id)
     }
 
     pub async fn list_route_snapshots(&self) -> Vec<CoreRoute> {
@@ -3590,13 +3611,20 @@ pub(crate) async fn send_msg_internal(
         // Never let a lost direct connection fall through to a relay, even
         // if it vanished after the bridge resolved the destination.
         if packet_type == PacketType::RawUdp as u8 {
-            let peer = peers.get_peer_by_id(dst_peer_id)
+            let peer = peers
+                .get_peer_by_id(dst_peer_id)
                 .ok_or(Error::PeerNoConnectionError(dst_peer_id))?;
             let conns = peer.list_peer_conns().await;
-            if conns.is_empty() || conns.iter().any(|c| !c.tunnel.as_ref()
-                .is_some_and(|t| matches!(t.tunnel_type.as_str(), "udp" | "tcp" | "ws" | "wss" | "wg" | "quic")))
-                || !peers.list_route_infos().await.iter().any(|r| r.peer_id == dst_peer_id
-                    && r.cost == 1 && r.next_hop_peer_id == dst_peer_id)
+            if conns.is_empty()
+                || conns.iter().any(|c| {
+                    !c.tunnel.as_ref().is_some_and(|t| {
+                        matches!(
+                            t.tunnel_type.as_str(),
+                            "udp" | "tcp" | "ws" | "wss" | "wg" | "quic"
+                        )
+                    })
+                })
+                || !peers.is_one_hop_to(dst_peer_id).await
             {
                 return Err(Error::RouteError(None));
             }

@@ -3,13 +3,20 @@ use std::{
     ffi::{CStr, CString, c_char},
     panic::{AssertUnwindSafe, catch_unwind},
     ptr,
-    sync::{LazyLock, Mutex},
+    sync::LazyLock,
 };
-use tokio::runtime::Runtime;
+use tokio::{
+    runtime::{Builder, Runtime},
+    sync::Mutex,
+};
 
 static STATE: LazyLock<(Runtime, Mutex<Engine>)> = LazyLock::new(|| {
     (
-        Runtime::new().expect("cannot start room runtime"),
+        Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("cannot start room runtime"),
         Mutex::new(Engine::default()),
     )
 });
@@ -30,39 +37,44 @@ unsafe fn string<'a>(p: *const c_char) -> Option<&'a str> {
 pub unsafe extern "C" fn rc_et_start(config_json: *const c_char) -> i32 {
     guarded(-1, || {
         let (rt, state) = &*STATE;
-        let mut e = state.lock().ok()?;
-        let Some(raw) = (unsafe { string(config_json) }) else {
-            e.set_error("invalid utf8 config".to_owned());
-            return Some(-1);
-        };
-        let c: Config = match serde_json::from_str(raw) {
-            Ok(c) => c,
-            Err(err) => {
-                e.set_error(format!("json: {err}"));
+        rt.block_on(async {
+            let mut e = state.lock().await;
+            let Some(raw) = (unsafe { string(config_json) }) else {
+                e.set_error("invalid utf8 config".to_owned());
                 return Some(-1);
+            };
+            let c: Config = match serde_json::from_str(raw) {
+                Ok(c) => c,
+                Err(err) => {
+                    e.set_error(format!("json: {err}"));
+                    return Some(-1);
+                }
+            };
+            match e.start(c).await {
+                Ok(()) => Some(0),
+                Err(err) => {
+                    e.set_error(format!("{err:#}"));
+                    Some(-1)
+                }
             }
-        };
-        match rt.block_on(e.start(c)) {
-            Ok(()) => Some(0),
-            Err(err) => {
-                e.set_error(format!("{err:#}"));
-                Some(-1)
-            }
-        }
+        })
     })
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn rc_et_stop() -> i32 {
     guarded(-1, || {
         let (rt, s) = &*STATE;
-        rt.block_on(s.lock().ok()?.stop()).ok().map(|_| 0)
+        rt.block_on(async { s.lock().await.stop().await })
+            .ok()
+            .map(|_| 0)
     })
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rc_et_ensure_forward(name: *const c_char) -> i32 {
     guarded(-1, || {
         let (rt, s) = &*STATE;
-        rt.block_on(s.lock().ok()?.ensure_forward(unsafe { string(name) }?))
+        let name = unsafe { string(name) }?;
+        rt.block_on(async { s.lock().await.ensure_forward(name).await })
             .ok()
             .map(i32::from)
     })
@@ -71,7 +83,7 @@ pub unsafe extern "C" fn rc_et_ensure_forward(name: *const c_char) -> i32 {
 pub extern "C" fn rc_et_status_json() -> *mut c_char {
     guarded(ptr::null_mut(), || {
         let (rt, s) = &*STATE;
-        let status = rt.block_on(s.lock().ok()?.status()).ok()?;
+        let status = rt.block_on(async { s.lock().await.status().await }).ok()?;
         Some(CString::new(status.to_string()).ok()?.into_raw())
     })
 }

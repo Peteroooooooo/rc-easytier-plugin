@@ -40,7 +40,10 @@ fn main() -> Result<()> {
     if std::env::args().skip(1).collect::<Vec<_>>() != ["--stdio"] {
         anyhow::bail!("expected --stdio")
     }
-    let rt = tokio::runtime::Runtime::new()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(std::thread::available_parallelism()?.get().clamp(2, 4))
+        .enable_all()
+        .build()?;
     let mut engine = Engine::default();
     let mut input = io::stdin().lock();
     #[cfg(any(windows, unix))]

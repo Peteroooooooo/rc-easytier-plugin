@@ -1,8 +1,17 @@
 use easytier_core::{
     packet::{PacketType, ZCPacket},
-    peers::{PeerPacketFilter, PeerPacketFilterResult, peer_manager::PeerManagerCore},
+    peers::{
+        PeerPacketFilter, PeerPacketFilterResult,
+        peer_manager::{DirectPeerKey, PeerManagerCore},
+    },
 };
-use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
+use socket2::{Domain, Protocol, Socket, Type};
+use std::{
+    collections::HashMap,
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     net::UdpSocket,
     sync::{mpsc, oneshot},
@@ -11,14 +20,24 @@ use tokio::{
 };
 
 const LIMIT: usize = 1380;
+const SOCKET_BUF: usize = 1024 * 1024;
 const TTL: Duration = Duration::from_secs(180);
 const MAX_SESSIONS: usize = 1024;
 
+fn bind_loopback_udp() -> std::io::Result<UdpSocket> {
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    let _ = sock.set_recv_buffer_size(SOCKET_BUF);
+    let _ = sock.set_send_buffer_size(SOCKET_BUF);
+    sock.set_nonblocking(true)?;
+    sock.bind(&SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into())?;
+    UdpSocket::from_std(sock.into())
+}
+
 pub enum Event {
     Forward(String, oneshot::Sender<anyhow::Result<u16>>),
-    Viewer(String, SocketAddr, Vec<u8>),
-    Reply((u32, u16), Vec<u8>),
-    Wire(u32, u16, u8, Vec<u8>),
+    Viewer(String, SocketAddr, ZCPacket),
+    Reply((u32, u16), ZCPacket),
+    Wire(u32, u16, u8, ZCPacket),
     Ports(oneshot::Sender<HashMap<String, u16>>),
 }
 
@@ -39,7 +58,7 @@ impl PeerPacketFilter for Filter {
                 h.from_peer_id.get(),
                 u16::from_be_bytes([data[1], data[2]]),
                 data[0],
-                data[3..].to_vec(),
+                p,
             ));
         }
         PeerPacketFilterResult::Consumed
@@ -58,39 +77,17 @@ struct Viewer {
     touched: Instant,
 }
 
-async fn resolve(
-    pm: &PeerManagerCore,
-    own: &str,
-    name: Option<&str>,
-    peer: Option<u32>,
-) -> Option<(u32, String)> {
-    let routes = pm.list_route_snapshots().await;
-    let route = routes.iter().find(|r| match name {
-        Some(n) => r.hostname == n,
-        None => Some(r.peer_id) == peer,
-    })?;
-    if route.hostname == own
-        || !super::valid_name(&route.hostname)
-        || routes
-            .iter()
-            .any(|r| r.peer_id != route.peer_id && r.hostname == route.hostname)
-        || route.cost != 1
-        || route.next_hop_peer_id != route.peer_id
-    {
-        return None;
-    }
-    pm.get_peer_map()
-        .get_peer_by_id(route.peer_id)
-        .filter(|p| p.has_live_conns())?;
-    Some((route.peer_id, route.hostname.clone()))
+fn read_packet() -> ZCPacket {
+    let mut p = ZCPacket::new_nic_packet();
+    let header = p.payload_offset() + 3;
+    // Read an extra byte: truncated oversized datagrams must not pass as LIMIT.
+    p.mut_inner().reserve(header + LIMIT + 1);
+    p.mut_inner().resize(header, 0);
+    p
 }
 
-async fn wire(pm: &PeerManagerCore, id: u32, sid: u16, flag: u8, data: &[u8]) {
-    let mut bytes = Vec::with_capacity(3 + data.len());
-    bytes.push(flag);
-    bytes.extend_from_slice(&sid.to_be_bytes());
-    bytes.extend_from_slice(data);
-    let mut p = ZCPacket::new_with_payload(&bytes);
+async fn wire(pm: &PeerManagerCore, id: u32, sid: u16, flag: u8, mut p: ZCPacket) {
+    p.mut_payload()[..3].copy_from_slice(&[flag, (sid >> 8) as u8, sid as u8]);
     p.fill_peer_manager_hdr(pm.my_peer_id(), id, PacketType::RawUdp as u8);
     if pm.send_msg_for_proxy(p, id).await.is_err() {
         eprintln!("RawUdp direct send unavailable")
@@ -105,6 +102,8 @@ pub async fn run(
     mut rx: mpsc::Receiver<Event>,
     mut stop: oneshot::Receiver<()>,
 ) {
+    let allowed_name = |name: &str| name != own && super::valid_name(name);
+    let resolve = |id| pm.unique_direct_peer(DirectPeerKey::Id(id), allowed_name);
     let mut readers = JoinSet::new();
     let mut forwards: HashMap<String, (Arc<UdpSocket>, u16)> = HashMap::new();
     let mut hosts: HashMap<(u32, u16), Host> = HashMap::new();
@@ -140,19 +139,16 @@ pub async fn run(
                         return Ok(*port);
                     }
                     anyhow::ensure!(forwards.len() < MAX_SESSIONS, "too many forwards");
-                    let socket = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await?);
+                    let socket = Arc::new(bind_loopback_udp()?);
                     let port = socket.local_addr()?.port();
                     forwards.insert(name.clone(), (socket.clone(), port));
                     let tx = tx.clone();
                     readers.spawn(async move {
-                        let mut buf = [0; 8192];
                         loop {
-                            match socket.recv_from(&mut buf).await {
+                            let mut p = read_packet();
+                            match socket.recv_buf_from(p.mut_inner()).await {
                                 Ok((n, addr)) if (1..=LIMIT).contains(&n) => {
-                                    if tx
-                                        .send(Event::Viewer(name.clone(), addr, buf[..n].to_vec()))
-                                        .await
-                                        .is_err()
+                                    if tx.send(Event::Viewer(name.clone(), addr, p)).await.is_err()
                                     {
                                         break;
                                     }
@@ -170,7 +166,8 @@ pub async fn run(
                 let _ = reply.send(result);
             }
             Event::Viewer(name, addr, data) => {
-                let Some((id, _)) = resolve(&pm, &own, Some(&name), None).await else {
+                let Some(id) = pm.unique_direct_peer(DirectPeerKey::Hostname(&name), allowed_name)
+                else {
                     continue;
                 };
                 let s = if let Some((&s, v)) = viewers
@@ -199,11 +196,11 @@ pub async fn run(
                     );
                     s
                 };
-                wire(&pm, id, s, 0, &data).await;
+                wire(&pm, id, s, 0, data).await;
             }
             Event::Wire(id, s, 0, data) => {
                 let Some(port) = port else { continue };
-                if resolve(&pm, &own, None, Some(id)).await.is_none() {
+                if resolve(id).is_none() {
                     continue;
                 }
                 let key = (id, s);
@@ -212,7 +209,7 @@ pub async fn run(
                         continue;
                     }
                     let setup = async {
-                        let sock = UdpSocket::bind(("127.0.0.1", 0)).await?;
+                        let sock = bind_loopback_udp()?;
                         sock.connect(("127.0.0.1", port)).await?;
                         Ok::<_, std::io::Error>(Arc::new(sock))
                     }
@@ -224,12 +221,11 @@ pub async fn run(
                     let sock = socket.clone();
                     let tx = tx.clone();
                     let reader = readers.spawn(async move {
-                        let mut buf = [0; 8192];
                         loop {
-                            match sock.recv(&mut buf).await {
+                            let mut p = read_packet();
+                            match sock.recv_buf(p.mut_inner()).await {
                                 Ok(n) if (1..=LIMIT).contains(&n) => {
-                                    if tx.send(Event::Reply(key, buf[..n].to_vec())).await.is_err()
-                                    {
+                                    if tx.send(Event::Reply(key, p)).await.is_err() {
                                         break;
                                     }
                                 }
@@ -251,27 +247,31 @@ pub async fn run(
                 }
                 let h = hosts.get_mut(&key).unwrap();
                 h.touched = Instant::now();
-                if h.socket.send(&data).await.is_err() {
+                if h.socket.send(&data.payload()[3..]).await.is_err() {
                     eprintln!("RawUdp host port unavailable")
                 }
             }
             Event::Reply((id, s), data) => {
                 if let Some(h) = hosts.get_mut(&(id, s))
-                    && resolve(&pm, &own, None, Some(id)).await.is_some()
+                    && resolve(id).is_some()
                 {
                     h.touched = Instant::now();
-                    wire(&pm, id, s, 1, &data).await;
+                    wire(&pm, id, s, 1, data).await;
                 }
             }
             Event::Wire(id, s, 1, data) => {
                 if let Some(v) = viewers.get_mut(&s)
                     && v.peer == id
-                    && resolve(&pm, &own, Some(&v.name), None)
-                        .await
-                        .is_some_and(|(peer, _)| peer == id)
+                    && pm.unique_direct_peer(DirectPeerKey::Hostname(&v.name), allowed_name)
+                        == Some(id)
                 {
                     v.touched = Instant::now();
-                    if forwards[&v.name].0.send_to(&data, v.addr).await.is_err() {
+                    if forwards[&v.name]
+                        .0
+                        .send_to(&data.payload()[3..], v.addr)
+                        .await
+                        .is_err()
+                    {
                         eprintln!("RawUdp viewer port unavailable")
                     }
                 }

@@ -1,4 +1,4 @@
-use easytier_core::config::toml::ConfigLoader;
+use easytier_core::config::toml::{ConfigLoader, TomlConfig};
 use rc_easytier::{Config, Room};
 use std::time::Duration;
 use tokio::{
@@ -9,14 +9,21 @@ use tokio::{
 fn name(n: u32) -> String {
     format!("rc-{n:064x}")
 }
-async fn node(n: u32, proto: &str, host: Option<u16>, relay: bool) -> Room {
+fn loopback_config(
+    n: u32,
+    proto: &str,
+    host: Option<u16>,
+    secure_mode: bool,
+    peers: Vec<String>,
+) -> TomlConfig {
     let c = Config {
         room_name: "loopback-room".into(),
         room_secret: "test-only".into(),
         hostname: name(n),
-        peers: vec![],
+        peers,
         host_udp_port: host,
-        allow_relay: relay,
+        secure_mode,
+        enable_ipv6: false,
     };
     let native = c.native().unwrap();
     native.set_listeners(vec![format!("{proto}://127.0.0.1:0").parse().unwrap()]);
@@ -28,9 +35,42 @@ async fn node(n: u32, proto: &str, host: Option<u16>, relay: bool) -> Room {
     f.disable_upnp = true;
     f.disable_udp_hole_punching = true;
     f.disable_tcp_hole_punching = true;
-    f.enable_ipv6 = false;
     native.set_flags(f);
-    Room::open(native, host).await.unwrap()
+    native
+}
+
+async fn node(n: u32, proto: &str, host: Option<u16>, secure_mode: bool) -> Room {
+    Room::open(loopback_config(n, proto, host, secure_mode, vec![]), host)
+        .await
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn secure_room_connects_with_native_peer_pin() {
+    let host = loopback_config(21, "tcp", None, true, vec![]);
+    let public = host.get_secure_mode().unwrap().local_public_key.unwrap();
+    let host = Room::open(host, None).await.unwrap();
+    let url = host
+        .instance
+        .running_listeners()
+        .into_iter()
+        .find(|u| u.scheme() == "tcp")
+        .unwrap();
+    let viewer = Room::open(
+        loopback_config(
+            22,
+            "tcp",
+            None,
+            true,
+            vec![format!("{url}#pubkey={public}")],
+        ),
+        None,
+    )
+    .await
+    .unwrap();
+    route(&viewer, &host, 1).await;
+    viewer.stop().await.unwrap();
+    host.stop().await.unwrap();
 }
 fn connect(a: &Room, b: &Room, proto: &str) {
     let mut url = b
@@ -114,7 +154,15 @@ async fn exercise(proto: &str) {
             .as_array()
             .unwrap()
             .iter()
-            .any(|r| r["hostname"] == name(2) && r["direct"] == true && r["tunnel_type"] == proto)
+            .any(|r| r["hostname"] == name(2)
+                && r["direct"] == true
+                && r["tunnel_type"] == proto
+                && r["transport"]
+                    == if matches!(proto, "udp" | "quic" | "wg") {
+                        "udp"
+                    } else {
+                        "tcp"
+                    })
     );
     let dup = node(2, proto, None, false).await;
     connect(&dup, &a, proto);
@@ -156,11 +204,11 @@ async fn direct_quic() {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multi_hop_never_forwards() {
-    for relay in [false, true] {
+    for secure_mode in [false, true] {
         let (h, v) = (udp().await, udp().await);
-        let a = node(10, "tcp", None, relay).await;
-        let m = node(11, "tcp", None, relay).await;
-        let b = node(12, "tcp", Some(h.local_addr().unwrap().port()), relay).await;
+        let a = node(10, "tcp", None, secure_mode).await;
+        let m = node(11, "tcp", None, secure_mode).await;
+        let b = node(12, "tcp", Some(h.local_addr().unwrap().port()), secure_mode).await;
         connect(&a, &m, "tcp");
         connect(&b, &m, "tcp");
         route(&a, &b, 2).await;
@@ -177,6 +225,7 @@ async fn multi_hop_never_forwards() {
                 .any(|r| r["peer_id"] == b.instance.peer_id()
                     && r["direct"] == false
                     && r["tunnel_type"].is_null()
+                    && r["transport"].is_null()
                     && r["latency_ms"].is_null())
         );
         // Change only the route while preserving the local port and both peers.

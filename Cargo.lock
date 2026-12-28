@@ -7834,6 +7834,7 @@ dependencies = [
  "easytier-core",
  "serde",
  "serde_json",
+ "socket2",
  "tokio",
  "url",
 ]

@@ -8,7 +8,7 @@ proc = subprocess.Popen([sys.argv[1], "--stdio"], stdin=subprocess.PIPE,
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 name = lambda n: "rc-" + f"{n:064x}"
 config = dict(room_name="local-smoke", room_secret="private-test-sentinel",
-              hostname=name(0), peers=[], host_udp_port=None, allow_relay=False)
+              hostname=name(0), peers=[], host_udp_port=None)
 def request(id, cmd, **kw):
     print(json.dumps(dict(id=id, cmd=cmd, **kw)), file=proc.stdin, flush=True)
     reply = json.loads(proc.stdout.readline())

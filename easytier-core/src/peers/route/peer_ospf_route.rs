@@ -2369,6 +2369,7 @@ struct PeerRouteServiceImpl {
 
     cost_calculator: std::sync::RwLock<Option<RouteCostCalculator>>,
     route_table: OspfRouteTable,
+    unique_names: RwLock<HashMap<String, Option<PeerId>>>,
     route_table_with_cost: OspfRouteTable,
     foreign_network_owner_map: DashMap<CoreNetworkIdentity, Vec<PeerId>>,
     foreign_network_my_peer_id_map: DashMap<(String, PeerId), PeerId>,
@@ -2427,6 +2428,7 @@ impl PeerRouteServiceImpl {
             cost_calculator: std::sync::RwLock::new(Some(Box::new(DefaultRouteCostCalculator))),
 
             route_table: OspfRouteTable::new(),
+            unique_names: RwLock::default(),
             route_table_with_cost: OspfRouteTable::new(),
             foreign_network_owner_map: DashMap::with_shard_amount(small_map_shard_amount()),
             foreign_network_my_peer_id_map: DashMap::with_shard_amount(small_map_shard_amount()),
@@ -2831,6 +2833,8 @@ impl PeerRouteServiceImpl {
             .begin_update();
 
         let calc_locked = self.cost_calculator.read().unwrap();
+        // Readers must never pair a new route with an old uniqueness decision.
+        let mut names = self.unique_names.write();
         let route_snapshot = self.local_route_snapshot();
 
         self.route_table.build_from_snapshot(
@@ -2839,6 +2843,21 @@ impl PeerRouteServiceImpl {
             NextHopPolicy::LeastHop,
             calc_locked.as_ref().unwrap(),
         );
+
+        names.clear();
+        for info in self.route_table.peer_infos.iter() {
+            let id = *info.key();
+            if id != self.my_peer_id
+                && self.route_table.get_next_hop(id).is_some()
+                && let Some(name) = &info.hostname
+            {
+                names
+                    .entry(name.clone())
+                    .and_modify(|id| *id = None)
+                    .or_insert(Some(id));
+            }
+        }
+        drop(names);
 
         self.route_table_with_cost.build_from_snapshot(
             self.my_peer_id,
@@ -4343,6 +4362,23 @@ impl Debug for PeerRoute {
 }
 
 impl PeerRoute {
+    pub(crate) fn unique_direct_peer(
+        &self,
+        key: crate::peers::peer_manager::DirectPeerKey<'_>,
+        accept: impl FnOnce(&str) -> bool,
+    ) -> Option<PeerId> {
+        use crate::peers::peer_manager::DirectPeerKey;
+        let names = self.service_impl.unique_names.read();
+        let table = &self.service_impl.route_table;
+        let id = match key {
+            DirectPeerKey::Hostname(name) => (*names.get(name)?)?,
+            DirectPeerKey::Id(id) => id,
+        };
+        let info = table.peer_infos.get(&id)?;
+        let name = info.hostname.as_deref()?;
+        (self.is_one_hop_to(id) && names.get(name) == Some(&Some(id)) && accept(name)).then_some(id)
+    }
+
     pub(crate) async fn withdraw_self_conn_info(&self) -> bool {
         if self.service_impl.stopped.load(Ordering::Acquire) {
             return true;
@@ -4615,6 +4651,13 @@ impl Drop for PeerRoute {
 
 #[async_trait::async_trait]
 impl Route for PeerRoute {
+    fn is_one_hop_to(&self, id: PeerId) -> bool {
+        self.service_impl
+            .route_table
+            .get_next_hop(id)
+            .is_some_and(|hop| hop.path_len == 1 && hop.next_hop_peer_id == id)
+    }
+
     async fn open(&self, interface: RouteInterfaceBox) -> Result<u8, ()> {
         *self.service_impl.interface.lock().await = Some(interface);
         self.start().await;

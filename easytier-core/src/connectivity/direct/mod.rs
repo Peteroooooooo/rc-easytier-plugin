@@ -457,69 +457,109 @@ where
             .map(Ipv4Addr::from)
             .collect();
 
-        while !available_listeners.is_empty() {
+        // Only the UDP-first profile races TCP. Other protocol preferences
+        // retain their existing ordering and per-interface head start.
+        if self.options.default_protocol == "udp"
+            && available_listeners.iter().any(|u| u.scheme() == "udp")
+            && available_listeners.iter().any(|u| u.scheme() == "tcp")
+        {
+            let (udp, others): (Vec<_>, Vec<_>) = available_listeners
+                .into_iter()
+                .partition(|u| u.scheme() == "udp");
+            let (tcp, rest): (Vec<_>, Vec<_>) =
+                others.into_iter().partition(|u| u.scheme() == "tcp");
+            available_listeners = rest;
+            let udp = self.try_direct_group(dst_peer_id, &ip_list, udp, &interface_ipv4s);
+            tokio::pin!(udp);
+            let delay = crate::foundation::time::sleep(DIRECT_CONNECT_FALLBACK_DELAY);
+            let udp_done = tokio::select! {
+                biased;
+                _ = &mut udp => true,
+                _ = delay => false,
+            };
             if self.peer_manager.has_directly_connected_conn(dst_peer_id) {
                 return Ok(());
             }
-
-            let listener = available_listeners.last().expect("non-empty listener list");
-            let current_scheme = listener.scheme().to_owned();
-            let mut candidates = Vec::new();
-            let mut tasks = JoinSet::new();
-            let mut domain_listeners = Vec::new();
-            while available_listeners
-                .last()
-                .is_some_and(|listener| listener.scheme() == current_scheme)
-            {
-                let listener = available_listeners.pop().expect("listener should exist");
-                if matches!(listener.host(), Some(Host::Domain(host)) if host.parse::<IpAddr>().is_err())
-                {
-                    domain_listeners.push(listener);
-                    continue;
+            let tcp = self.try_direct_group(dst_peer_id, &ip_list, tcp, &interface_ipv4s);
+            if udp_done {
+                tcp.await;
+            } else {
+                tokio::pin!(tcp);
+                tokio::select! {
+                    _ = &mut udp => if !self.peer_manager.has_directly_connected_conn(dst_peer_id) { tcp.await },
+                    _ = &mut tcp => if !self.peer_manager.has_directly_connected_conn(dst_peer_id) { udp.await },
                 }
-                self.collect_direct_connect_candidates(&ip_list, &listener, &mut candidates)
-                    .await;
             }
-            self.listener_blacklist.cleanup();
-            let prefer_interface = candidates.iter().any(|url| {
-                is_interface_candidate(url, &interface_ipv4s)
-                    && !self
-                        .listener_blacklist
-                        .contains(&ListenerBlacklistKey(dst_peer_id, url.to_string()))
-            });
-            let fallback_at = prefer_interface
-                .then(|| crate::foundation::time::Instant::now() + DIRECT_CONNECT_FALLBACK_DELAY);
+        }
+        while let Some(last) = available_listeners.last() {
+            if self.peer_manager.has_directly_connected_conn(dst_peer_id) {
+                return Ok(());
+            }
+            let start = available_listeners
+                .iter()
+                .rposition(|u| u.scheme() != last.scheme())
+                .map_or(0, |i| i + 1);
+            let group = available_listeners.split_off(start);
+            self.try_direct_group(dst_peer_id, &ip_list, group, &interface_ipv4s)
+                .await;
+        }
+        Ok(())
+    }
+
+    async fn try_direct_group(
+        self: &Arc<Self>,
+        dst_peer_id: PeerId,
+        ip_list: &GetIpListResponse,
+        listeners: Vec<Url>,
+        interface_ipv4s: &HashSet<Ipv4Addr>,
+    ) {
+        let mut candidates = Vec::new();
+        let mut tasks = JoinSet::new();
+        let mut domain_listeners = Vec::new();
+        for listener in listeners {
+            if matches!(listener.host(), Some(Host::Domain(host)) if host.parse::<IpAddr>().is_err())
+            {
+                domain_listeners.push(listener);
+                continue;
+            }
+            self.collect_direct_connect_candidates(ip_list, &listener, &mut candidates)
+                .await;
+        }
+        self.listener_blacklist.cleanup();
+        let prefer_interface = candidates.iter().any(|url| {
+            is_interface_candidate(url, interface_ipv4s)
+                && !self
+                    .listener_blacklist
+                    .contains(&ListenerBlacklistKey(dst_peer_id, url.to_string()))
+        });
+        let fallback_at = prefer_interface
+            .then(|| crate::foundation::time::Instant::now() + DIRECT_CONNECT_FALLBACK_DELAY);
+        self.spawn_direct_connect_tasks(
+            dst_peer_id,
+            candidates,
+            interface_ipv4s,
+            fallback_at,
+            &mut tasks,
+        );
+        // Slow DNS must not hold numeric candidates outside the window.
+        // Domains are fallback candidates because their eventual dial can
+        // resolve to a different address than this observation.
+        for listener in domain_listeners {
+            if self.peer_manager.has_directly_connected_conn(dst_peer_id) {
+                break;
+            }
+            let mut candidates = Vec::new();
+            self.collect_direct_connect_candidates(ip_list, &listener, &mut candidates)
+                .await;
             self.spawn_direct_connect_tasks(
                 dst_peer_id,
                 candidates,
-                &interface_ipv4s,
+                interface_ipv4s,
                 fallback_at,
                 &mut tasks,
             );
-            // Slow DNS must not hold numeric candidates outside the window.
-            // Domains are fallback candidates because their eventual dial can
-            // resolve to a different address than this observation.
-            for listener in domain_listeners {
-                if self.peer_manager.has_directly_connected_conn(dst_peer_id) {
-                    break;
-                }
-                let mut candidates = Vec::new();
-                self.collect_direct_connect_candidates(&ip_list, &listener, &mut candidates)
-                    .await;
-                self.spawn_direct_connect_tasks(
-                    dst_peer_id,
-                    candidates,
-                    &interface_ipv4s,
-                    fallback_at,
-                    &mut tasks,
-                );
-            }
-            let _ = tasks.join_all().await;
-            if self.peer_manager.has_directly_connected_conn(dst_peer_id) {
-                return Ok(());
-            }
         }
-        Ok(())
+        let _ = tasks.join_all().await;
     }
 
     fn spawn_direct_connect_tasks(

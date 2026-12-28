@@ -428,6 +428,14 @@ impl PeerMap {
         route_map
     }
 
+    pub(crate) async fn is_one_hop_to(&self, id: PeerId) -> bool {
+        self.routes
+            .read()
+            .await
+            .first()
+            .is_some_and(|route| route.is_one_hop_to(id))
+    }
+
     pub async fn list_route_infos(&self) -> Vec<CoreRoute> {
         if let Some(route) = self.routes.read().await.iter().next() {
             return route.list_routes().await;

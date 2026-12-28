@@ -274,21 +274,53 @@ async fn cancelling_the_attempt_cancels_deferred_and_active_dials() {
     stop(&data, &protocol).await;
 }
 
+#[derive(Default)]
+struct PendingDns {
+    queries: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl DnsResolver for PendingDns {
+    async fn resolve(&self, query: crate::host::dns::DnsQuery) -> anyhow::Result<Vec<IpAddr>> {
+        self.queries.lock().unwrap().push(query.host);
+        std::future::pending().await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn udp_first_blocked_dns_allows_tcp_after_head_start() {
+    let (mut data, protocol, mut attempts) = connector(DialResult::Success, DialResult::Success);
+    let dns = Arc::new(PendingDns::default());
+    let d = Arc::get_mut(&mut data).unwrap();
+    d.options.default_protocol = "udp".into();
+    d.dns = dns.clone();
+    let mut list = ip_list();
+    list.listeners = [
+        "udp://pending.example:11010".to_owned(),
+        format!("tcp://{INTERFACE_IP}:11010"),
+    ]
+    .into_iter()
+    .map(|u| Url::parse(&u).unwrap().into())
+    .collect();
+    let start = tokio::time::Instant::now();
+    let id = protocol.remote.my_peer_id();
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        data.try_direct_connect_with_ip_list(id, list),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(dns.queries.lock().unwrap().as_slice(), ["pending.example"]);
+    let (addr, at) = attempts.try_recv().unwrap();
+    assert_eq!(addr.ip(), IpAddr::V4(INTERFACE_IP));
+    assert_eq!(at.duration_since(start), Duration::from_millis(200));
+    assert!(data.peer_manager.has_directly_connected_conn(id));
+    stop(&data, &protocol).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn slow_dns_does_not_hold_numeric_dials_or_their_fallback() {
-    #[derive(Default)]
-    struct PendingDns {
-        queries: Mutex<Vec<String>>,
-    }
-
-    #[async_trait]
-    impl DnsResolver for PendingDns {
-        async fn resolve(&self, query: crate::host::dns::DnsQuery) -> anyhow::Result<Vec<IpAddr>> {
-            self.queries.lock().unwrap().push(query.host);
-            std::future::pending().await
-        }
-    }
-
     for advertise_interface in [true, false] {
         for wildcard_listener in [true, false] {
             let (mut data, protocol, mut attempts) =

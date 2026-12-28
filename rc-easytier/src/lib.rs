@@ -2,6 +2,8 @@ mod ffi;
 mod raw_udp_bridge;
 use anyhow::{Result, anyhow, ensure};
 use easytier::instance::factory::{NativeCoreInstance, create_native_instance};
+use easytier::proto::common::SecureModeConfig;
+use easytier_core::config::normalize_secure_mode_config;
 use easytier_core::config::toml::{ConfigLoader, NetworkIdentity, PeerConfig, TomlConfig};
 use raw_udp_bridge::{Event, Filter};
 use serde::Deserialize;
@@ -19,8 +21,15 @@ pub struct Config {
     pub hostname: String,
     pub peers: Vec<String>,
     pub host_udp_port: Option<u16>,
-    pub allow_relay: bool,
+    #[serde(default)]
+    pub secure_mode: bool,
+    #[serde(default = "default_ipv6")]
+    pub enable_ipv6: bool,
 }
+fn default_ipv6() -> bool {
+    true
+}
+
 fn valid_name(s: &str) -> bool {
     s.len() == 67
         && s.strip_prefix("rc-").is_some_and(|id| {
@@ -39,11 +48,20 @@ impl Config {
         );
         let config = TomlConfig::default();
         let mut flags = config.get_flags();
+        flags.default_protocol = "udp".into();
+        flags.enable_ipv6 = self.enable_ipv6;
+        flags.enable_encryption = true;
         flags.no_tun = true;
         flags.disable_relay_data = true;
         flags.relay_network_whitelist.clear();
         flags.bind_device = false;
         config.set_flags(flags);
+        if self.secure_mode {
+            config.set_secure_mode(Some(normalize_secure_mode_config(SecureModeConfig {
+                enabled: true,
+                ..Default::default()
+            })?));
+        }
         config.set_dhcp(false);
         config.set_dhcpv6(false);
         config.set_ipv6_public_addr_auto(false);
@@ -55,7 +73,7 @@ impl Config {
         config.set_listeners(vec!["tcp://0.0.0.0:0".parse()?, "udp://0.0.0.0:0".parse()?]);
         let mut peers = Vec::new();
         for peer in &self.peers {
-            let uri = url::Url::parse(peer).map_err(|_| anyhow!("invalid peer address"))?;
+            let mut uri = url::Url::parse(peer).map_err(|_| anyhow!("invalid peer address"))?;
             let is_ws = matches!(uri.scheme(), "ws" | "wss");
             ensure!(
                 matches!(uri.scheme(), "tcp" | "udp" | "ws" | "wss" | "wg" | "quic")
@@ -64,19 +82,50 @@ impl Config {
                     && uri.username().is_empty()
                     && uri.password().is_none()
                     && uri.query().is_none()
-                    && uri.fragment().is_none()
                     && (is_ws || uri.path().is_empty()),
                 "invalid peer address"
             );
+            let peer_public_key = if let Some(fragment) = uri.fragment() {
+                ensure!(self.secure_mode, "pinned peers require secure_mode");
+                let key = fragment
+                    .strip_prefix("pubkey=")
+                    .ok_or_else(|| anyhow!("invalid peer key fragment"))?;
+                let key_config = SecureModeConfig {
+                    local_public_key: Some(key.into()),
+                    ..Default::default()
+                };
+                key_config
+                    .public_key()
+                    .map_err(|_| anyhow!("invalid peer public key"))?;
+                uri.set_fragment(None);
+                key_config.local_public_key
+            } else {
+                None
+            };
+            ensure!(
+                !peers
+                    .iter()
+                    .any(|p: &PeerConfig| p.uri == uri && p.peer_public_key != peer_public_key),
+                "conflicting pins for peer address"
+            );
             peers.push(PeerConfig {
                 uri,
-                peer_public_key: None,
+                peer_public_key,
             });
         }
         config.set_peers(peers);
         Ok(config)
     }
 }
+fn transport(kind: &str) -> Option<(u8, &'static str)> {
+    match kind {
+        "udp" => Some((0, "udp")),
+        "wg" | "quic" => Some((1, "udp")),
+        "tcp" | "ws" | "wss" => Some((2, "tcp")),
+        _ => None,
+    }
+}
+
 pub struct Room {
     pub instance: Arc<NativeCoreInstance>,
     hostname: String,
@@ -149,14 +198,14 @@ impl Room {
                 && let Some(peer) = pm.get_peer_map().get_peer_by_id(r.peer_id)
             {
                 let conns = peer.list_peer_conns().await;
-                conn = conns.into_iter().find(|c| {
-                    c.tunnel.as_ref().is_some_and(|t| {
-                        matches!(
-                            t.tunnel_type.as_str(),
-                            "tcp" | "udp" | "ws" | "wss" | "wg" | "quic"
-                        )
+                conn = conns
+                    .into_iter()
+                    .filter_map(|c| {
+                        let (rank, _) = transport(&c.tunnel.as_ref()?.tunnel_type)?;
+                        Some((rank, c))
                     })
-                });
+                    .min_by_key(|(rank, _)| *rank)
+                    .map(|(_, c)| c);
             }
             // An empty RTT window is reported as zero by EasyTier. Loss also
             // starts at zero before the first completed probe.
@@ -167,6 +216,7 @@ impl Room {
                 .map(|s| s.latency_us as f64 / 1000.0);
             peers.push(json!({"hostname":r.hostname,"peer_id":r.peer_id,"direct":conn.is_some(),
                 "tunnel_type":conn.as_ref().and_then(|c|c.tunnel.as_ref()).map(|t|&t.tunnel_type),
+                "transport":conn.as_ref().and_then(|c| c.tunnel.as_ref()).and_then(|t| transport(&t.tunnel_type)).map(|(_, kind)| kind),
                 "latency_ms":latency,
                 "loss_rate":conn.as_ref().filter(|c|latency.is_some() || c.loss_rate>0.0).map(|c|c.loss_rate),"local_udp_port":ports.get(&r.hostname).filter(|_|unique)}));
         }
@@ -244,7 +294,8 @@ mod tests {
             hostname: format!("rc-{:064x}", 1u32),
             peers: peers.iter().map(|s| (*s).into()).collect(),
             host_udp_port: None,
-            allow_relay: false,
+            secure_mode: false,
+            enable_ipv6: true,
         }
     }
 
@@ -263,6 +314,61 @@ mod tests {
         ];
         let native = config_with_peers(&peers).native().unwrap();
         assert_eq!(native.get_peers().len(), peers.len());
+    }
+
+    #[test]
+    fn status_prefers_actual_udp_then_other_datagram_connections() {
+        let rank = |s| transport(s).unwrap().0;
+        assert!(rank("udp") < rank("quic"));
+        assert!(rank("wg") < rank("tcp"));
+        assert_eq!(transport("ring"), None);
+    }
+
+    #[test]
+    fn config_defaults_and_explicit_flags() {
+        let mut input = json!({"room_name":"room","room_secret":"test","hostname":format!("rc-{:064x}",1),"peers":[]});
+        let c: Config = serde_json::from_value(input.clone()).unwrap();
+        let native = c.native().unwrap();
+        assert!(!c.secure_mode && c.enable_ipv6);
+        assert!(native.get_secure_mode().is_none());
+        assert!(native.get_flags().enable_encryption && native.get_flags().enable_ipv6);
+        assert_eq!(native.get_flags().default_protocol, "udp");
+        input["secure_mode"] = true.into();
+        input["enable_ipv6"] = false.into();
+        let native = serde_json::from_value::<Config>(input)
+            .unwrap()
+            .native()
+            .unwrap();
+        assert!(!native.get_flags().enable_ipv6);
+        let keys = native.get_secure_mode().unwrap();
+        assert!(keys.enabled && keys.private_key().is_ok() && keys.public_key().is_ok());
+    }
+
+    #[test]
+    fn validates_pin_before_publishing_fragment_free_uri() {
+        let mut c = config_with_peers(&[]);
+        c.secure_mode = true;
+        let key = c
+            .native()
+            .unwrap()
+            .get_secure_mode()
+            .unwrap()
+            .local_public_key
+            .unwrap();
+        let addr = "tcp://127.0.0.1:11010";
+        c.peers = vec![format!("{addr}#pubkey={key}")];
+        let peer = c.native().unwrap().get_peers().remove(0);
+        assert_eq!(peer.uri.as_str(), addr);
+        assert_eq!(peer.peer_public_key.as_deref(), Some(key.as_str()));
+        c.secure_mode = false;
+        assert!(c.native().is_err());
+        c.secure_mode = true;
+        c.peers.insert(0, addr.into());
+        assert!(c.native().is_err());
+        for fragment in ["pubkey=", "pubkey=AQ==", "pubkey=!!!", "key=abcd", ""] {
+            c.peers = vec![format!("{addr}#{fragment}")];
+            assert!(c.native().is_err());
+        }
     }
 
     #[test]
