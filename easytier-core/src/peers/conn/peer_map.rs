@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap},
     net::{Ipv4Addr, Ipv6Addr},
     sync::Arc,
 };
@@ -42,7 +42,7 @@ pub struct PeerMap {
     peer_map: DashMap<PeerId, Arc<Peer>>,
     packet_send: PacketRecvChan,
     routes: RwLock<Vec<ArcRoute>>,
-    alive_client_urls: Arc<Mutex<HashMap<url::Url, HashSet<PeerConnId>>>>,
+    alive_client_urls: Arc<Mutex<HashMap<url::Url, HashMap<PeerConnId, PeerId>>>>,
 }
 
 impl PeerMap {
@@ -103,11 +103,12 @@ impl PeerMap {
         let alive_conns_weak = Arc::downgrade(&self.alive_client_urls);
         let conn_id = close_notifier.get_conn_id();
         let alive_client_url: url::Url = conn_info.tunnel?.remote_addr?.into();
+        let peer_id = peer_conn.get_peer_id();
         self.alive_client_urls
             .lock()
             .entry(alive_client_url.clone())
             .or_default()
-            .insert(conn_id);
+            .insert(conn_id, peer_id);
 
         tokio::spawn(async move {
             if let Some(mut waiter) = close_notifier.get_waiter().await {
@@ -118,7 +119,7 @@ impl PeerMap {
             };
             let mut guard = alive_conns.lock();
             if let Some(conn_ids) = guard.get_mut(&alive_client_url) {
-                conn_ids.retain(|id| id != &conn_id);
+                conn_ids.remove(&conn_id);
                 if conn_ids.is_empty() {
                     guard.remove(&alive_client_url);
                 }
@@ -137,6 +138,15 @@ impl PeerMap {
 
     pub fn is_client_url_alive(&self, url: &url::Url) -> bool {
         self.alive_client_urls.lock().contains_key(url)
+    }
+
+    pub fn client_peer_id_by_url(&self, url: &url::Url) -> Option<PeerId> {
+        self.alive_client_urls
+            .lock()
+            .get(url)?
+            .values()
+            .next()
+            .copied()
     }
 
     pub fn get_peer_by_id(&self, peer_id: PeerId) -> Option<Arc<Peer>> {

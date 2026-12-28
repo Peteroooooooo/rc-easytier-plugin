@@ -20,6 +20,10 @@ use tokio::{
 };
 
 const LIMIT: usize = 1380;
+const RELAY_LIMIT: usize = 1280;
+const MAGIC: &[u8; 4] = b"RCE1";
+const DIRECT_HDR: usize = 3;
+const RELAY_HDR: usize = MAGIC.len() + DIRECT_HDR;
 const SOCKET_BUF: usize = 1024 * 1024;
 const TTL: Duration = Duration::from_secs(180);
 const MAX_SESSIONS: usize = 1024;
@@ -33,12 +37,24 @@ fn bind_loopback_udp() -> std::io::Result<UdpSocket> {
     UdpSocket::from_std(sock.into())
 }
 
+pub struct Ports {
+    pub forwards: HashMap<String, u16>,
+    pub inbound: HashMap<u32, Vec<u16>>,
+}
+
 pub enum Event {
     Forward(String, oneshot::Sender<anyhow::Result<u16>>),
     Viewer(String, SocketAddr, ZCPacket),
     Reply((u32, u16), ZCPacket),
-    Wire(u32, u16, u8, ZCPacket),
-    Ports(oneshot::Sender<HashMap<String, u16>>),
+    Wire {
+        from: u32,
+        ingress: Option<u32>,
+        relayed: bool,
+        sid: u16,
+        flag: u8,
+        packet: ZCPacket,
+    },
+    Ports(oneshot::Sender<Ports>),
 }
 
 pub struct Filter(pub mpsc::Sender<Event>);
@@ -48,25 +64,44 @@ impl PeerPacketFilter for Filter {
         let Some(h) = p.peer_manager_header() else {
             return PeerPacketFilterResult::Pass(p);
         };
-        if h.packet_type != PacketType::RawUdp as u8 {
-            return PeerPacketFilterResult::Pass(p);
+        if h.packet_type == PacketType::RawUdp as u8 {
+            let data = p.payload();
+            if (DIRECT_HDR + 1..=LIMIT + DIRECT_HDR).contains(&data.len()) && data[0] <= 1 {
+                // This media queue is intentionally lossy; never block control traffic.
+                let _ = self.0.try_send(Event::Wire {
+                    from: h.from_peer_id.get(),
+                    ingress: p.ingress_peer_id(),
+                    relayed: false,
+                    sid: u16::from_be_bytes([data[1], data[2]]),
+                    flag: data[0],
+                    packet: p,
+                });
+            }
+            return PeerPacketFilterResult::Consumed;
         }
-        let data = p.payload();
-        if (4..=LIMIT + 3).contains(&data.len()) && data[0] <= 1 {
-            // This media queue is intentionally lossy; never block control traffic.
-            let _ = self.0.try_send(Event::Wire(
-                h.from_peer_id.get(),
-                u16::from_be_bytes([data[1], data[2]]),
-                data[0],
-                p,
-            ));
+        if h.packet_type == PacketType::Data as u8 && h.is_not_send_to_tun() {
+            let data = p.payload();
+            if data.starts_with(MAGIC) {
+                if (RELAY_HDR + 1..=RELAY_LIMIT + RELAY_HDR).contains(&data.len()) && data[4] <= 1 {
+                    let _ = self.0.try_send(Event::Wire {
+                        from: h.from_peer_id.get(),
+                        ingress: p.ingress_peer_id(),
+                        relayed: true,
+                        sid: u16::from_be_bytes([data[5], data[6]]),
+                        flag: data[4],
+                        packet: p,
+                    });
+                }
+                return PeerPacketFilterResult::Consumed;
+            }
         }
-        PeerPacketFilterResult::Consumed
+        PeerPacketFilterResult::Pass(p)
     }
 }
 
 struct Host {
     socket: Arc<UdpSocket>,
+    port: u16,
     reader: tokio::task::AbortHandle,
     touched: Instant,
 }
@@ -77,20 +112,49 @@ struct Viewer {
     touched: Instant,
 }
 
+#[derive(Clone, Copy)]
+enum Path {
+    Direct,
+    Relay(u32),
+}
+
 fn read_packet() -> ZCPacket {
     let mut p = ZCPacket::new_nic_packet();
-    let header = p.payload_offset() + 3;
+    let header = p.payload_offset() + RELAY_HDR;
     // Read an extra byte: truncated oversized datagrams must not pass as LIMIT.
     p.mut_inner().reserve(header + LIMIT + 1);
     p.mut_inner().resize(header, 0);
     p
 }
 
-async fn wire(pm: &PeerManagerCore, id: u32, sid: u16, flag: u8, mut p: ZCPacket) {
-    p.mut_payload()[..3].copy_from_slice(&[flag, (sid >> 8) as u8, sid as u8]);
-    p.fill_peer_manager_hdr(pm.my_peer_id(), id, PacketType::RawUdp as u8);
-    if pm.send_msg_for_proxy(p, id).await.is_err() {
-        eprintln!("RawUdp direct send unavailable")
+async fn wire(pm: &PeerManagerCore, id: u32, path: Path, sid: u16, flag: u8, mut p: ZCPacket) {
+    let payload_len = p.payload().len() - RELAY_HDR;
+    match path {
+        Path::Direct => {
+            p.mut_payload().copy_within(RELAY_HDR.., DIRECT_HDR);
+            let new_len = p.payload_offset() + DIRECT_HDR + payload_len;
+            p.mut_inner().truncate(new_len);
+            p.mut_payload()[..DIRECT_HDR].copy_from_slice(&[flag, (sid >> 8) as u8, sid as u8]);
+            p.fill_peer_manager_hdr(pm.my_peer_id(), id, PacketType::RawUdp as u8);
+            if pm.send_msg_for_proxy(p, id).await.is_err() {
+                eprintln!("RawUdp direct send unavailable")
+            }
+        }
+        Path::Relay(relay_id) => {
+            if payload_len > RELAY_LIMIT {
+                return;
+            }
+            let buf = p.mut_payload();
+            buf[..4].copy_from_slice(MAGIC);
+            buf[4..7].copy_from_slice(&[flag, (sid >> 8) as u8, sid as u8]);
+            p.fill_peer_manager_hdr(pm.my_peer_id(), id, PacketType::Data as u8);
+            p.mut_peer_manager_header()
+                .unwrap()
+                .set_not_send_to_tun(true);
+            if pm.send_msg_via_relay(p, id, relay_id).await.is_err() {
+                eprintln!("RawUdp relay send unavailable")
+            }
+        }
     }
 }
 
@@ -98,12 +162,38 @@ pub async fn run(
     pm: Arc<PeerManagerCore>,
     own: String,
     port: Option<u16>,
+    relay_peer: Option<url::Url>,
     tx: mpsc::Sender<Event>,
     mut rx: mpsc::Receiver<Event>,
     mut stop: oneshot::Receiver<()>,
 ) {
     let allowed_name = |name: &str| name != own && super::valid_name(name);
-    let resolve = |id| pm.unique_direct_peer(DirectPeerKey::Id(id), allowed_name);
+    let resolve = |key: DirectPeerKey<'_>| -> Option<(u32, Path)> {
+        let key2 = match key {
+            DirectPeerKey::Hostname(s) => DirectPeerKey::Hostname(s),
+            DirectPeerKey::Id(id) => DirectPeerKey::Id(id),
+        };
+        if let Some(id) = pm.unique_direct_peer(key, allowed_name) {
+            return Some((id, Path::Direct));
+        }
+        let rid = relay_peer
+            .as_ref()
+            .and_then(|u| pm.peer_id_by_client_url(u))?;
+        pm.unique_relayed_peer(key2, rid, allowed_name)
+            .map(|id| (id, Path::Relay(rid)))
+    };
+    let verify_inbound = |key: DirectPeerKey<'_>, relayed: bool, ingress: Option<u32>| -> Option<u32> {
+        if !relayed {
+            return pm.unique_direct_peer(key, allowed_name);
+        }
+        let rid = relay_peer
+            .as_ref()
+            .and_then(|u| pm.peer_id_by_client_url(u))?;
+        if ingress != Some(rid) {
+            return None;
+        }
+        pm.unique_relayed_peer(key, rid, allowed_name)
+    };
     let mut readers = JoinSet::new();
     let mut forwards: HashMap<String, (Arc<UdpSocket>, u16)> = HashMap::new();
     let mut hosts: HashMap<(u32, u16), Host> = HashMap::new();
@@ -126,7 +216,16 @@ pub async fn run(
         };
         match event {
             Event::Ports(reply) => {
-                let _ = reply.send(forwards.iter().map(|(k, (_, p))| (k.clone(), *p)).collect());
+                let mut inbound = HashMap::<_, Vec<_>>::new();
+                for (&(id, _), h) in &hosts {
+                    if !h.reader.is_finished() && h.touched.elapsed() < TTL {
+                        inbound.entry(id).or_default().push(h.port);
+                    }
+                }
+                let _ = reply.send(Ports {
+                    forwards: forwards.iter().map(|(k, (_, p))| (k.clone(), *p)).collect(),
+                    inbound,
+                });
             }
             Event::Forward(name, reply) => {
                 let result = async {
@@ -166,8 +265,7 @@ pub async fn run(
                 let _ = reply.send(result);
             }
             Event::Viewer(name, addr, data) => {
-                let Some(id) = pm.unique_direct_peer(DirectPeerKey::Hostname(&name), allowed_name)
-                else {
+                let Some((id, path)) = resolve(DirectPeerKey::Hostname(&name)) else {
                     continue;
                 };
                 let s = if let Some((&s, v)) = viewers
@@ -196,11 +294,18 @@ pub async fn run(
                     );
                     s
                 };
-                wire(&pm, id, s, 0, data).await;
+                wire(&pm, id, path, s, 0, data).await;
             }
-            Event::Wire(id, s, 0, data) => {
+            Event::Wire {
+                from: id,
+                ingress,
+                relayed,
+                sid: s,
+                flag: 0,
+                packet: data,
+            } => {
                 let Some(port) = port else { continue };
-                if resolve(id).is_none() {
+                if verify_inbound(DirectPeerKey::Id(id), relayed, ingress).is_none() {
                     continue;
                 }
                 let key = (id, s);
@@ -211,10 +316,11 @@ pub async fn run(
                     let setup = async {
                         let sock = bind_loopback_udp()?;
                         sock.connect(("127.0.0.1", port)).await?;
-                        Ok::<_, std::io::Error>(Arc::new(sock))
+                        let bound_port = sock.local_addr()?.port();
+                        Ok::<_, std::io::Error>((Arc::new(sock), bound_port))
                     }
                     .await;
-                    let Ok(socket) = setup else {
+                    let Ok((socket, bound_port)) = setup else {
                         eprintln!("RawUdp local host socket unavailable");
                         continue;
                     };
@@ -240,6 +346,7 @@ pub async fn run(
                         key,
                         Host {
                             socket,
+                            port: bound_port,
                             reader,
                             touched: Instant::now(),
                         },
@@ -247,28 +354,37 @@ pub async fn run(
                 }
                 let h = hosts.get_mut(&key).unwrap();
                 h.touched = Instant::now();
-                if h.socket.send(&data.payload()[3..]).await.is_err() {
+                let hdr = if relayed { RELAY_HDR } else { DIRECT_HDR };
+                if h.socket.send(&data.payload()[hdr..]).await.is_err() {
                     eprintln!("RawUdp host port unavailable")
                 }
             }
             Event::Reply((id, s), data) => {
                 if let Some(h) = hosts.get_mut(&(id, s))
-                    && resolve(id).is_some()
+                    && let Some((_, path)) = resolve(DirectPeerKey::Id(id))
                 {
                     h.touched = Instant::now();
-                    wire(&pm, id, s, 1, data).await;
+                    wire(&pm, id, path, s, 1, data).await;
                 }
             }
-            Event::Wire(id, s, 1, data) => {
+            Event::Wire {
+                from: id,
+                ingress,
+                relayed,
+                sid: s,
+                flag: 1,
+                packet: data,
+            } => {
                 if let Some(v) = viewers.get_mut(&s)
                     && v.peer == id
-                    && pm.unique_direct_peer(DirectPeerKey::Hostname(&v.name), allowed_name)
+                    && verify_inbound(DirectPeerKey::Hostname(&v.name), relayed, ingress)
                         == Some(id)
                 {
                     v.touched = Instant::now();
+                    let hdr = if relayed { RELAY_HDR } else { DIRECT_HDR };
                     if forwards[&v.name]
                         .0
-                        .send_to(&data.payload()[3..], v.addr)
+                        .send_to(&data.payload()[hdr..], v.addr)
                         .await
                         .is_err()
                     {
@@ -276,7 +392,7 @@ pub async fn run(
                     }
                 }
             }
-            Event::Wire(..) => unreachable!(),
+            Event::Wire { .. } => unreachable!(),
         }
     }
     readers.shutdown().await;

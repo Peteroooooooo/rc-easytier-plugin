@@ -1307,6 +1307,40 @@ impl PeerManagerCore {
             .then_some(id)
     }
 
+    pub fn peer_id_by_client_url(&self, url: &url::Url) -> Option<PeerId> {
+        self.peers
+            .client_peer_id_by_url(url)
+            .or_else(|| {
+                self.foreign_network_client
+                    .get_peer_map()
+                    .client_peer_id_by_url(url)
+            })
+    }
+
+    /// A reachable, unambiguous hostname reachable in 2 hops via `relay_peer_id`.
+    pub fn unique_relayed_peer(
+        &self,
+        key: DirectPeerKey<'_>,
+        relay_peer_id: PeerId,
+        accept: impl FnOnce(&str) -> bool,
+    ) -> Option<PeerId> {
+        let relay_live = self
+            .peers
+            .get_peer_by_id(relay_peer_id)
+            .is_some_and(|p| p.has_live_conns())
+            || self
+                .foreign_network_client
+                .get_peer_map()
+                .get_peer_by_id(relay_peer_id)
+                .is_some_and(|p| p.has_live_conns());
+        if !relay_live {
+            return None;
+        }
+        self.route_algo_inst
+            .ospf_route()?
+            .unique_two_hop_peer_via(key, relay_peer_id, accept)
+    }
+
     pub async fn list_route_snapshots(&self) -> Vec<CoreRoute> {
         self.get_route().list_routes().await
     }
@@ -1762,6 +1796,17 @@ impl PeerManagerCore {
     ) -> Result<(), Error> {
         self.outbound_packet_router
             .send_msg_for_proxy(msg, dst_peer_id)
+            .await
+    }
+
+    pub async fn send_msg_via_relay(
+        &self,
+        msg: ZCPacket,
+        dst_peer_id: PeerId,
+        relay_peer_id: PeerId,
+    ) -> Result<(), Error> {
+        self.outbound_packet_router
+            .send_msg_via_relay(msg, dst_peer_id, relay_peer_id)
             .await
     }
 
@@ -2727,6 +2772,69 @@ impl PeerOutboundPacketRouter {
         result
     }
 
+    pub async fn send_msg_via_relay(
+        &self,
+        mut msg: ZCPacket,
+        dst_peer_id: PeerId,
+        relay_peer_id: PeerId,
+    ) -> Result<(), Error> {
+        let packet_policy = self.context.packet_policy();
+        self.mark_recent_traffic_with_policy(dst_peer_id, packet_policy);
+
+        if msg.peer_manager_header().unwrap().packet_type == PacketType::Data as u8 {
+            msg.flow_hash = crate::packet::flow::parse_flow_hash(&msg);
+        }
+
+        self.counters
+            .compress_tx_bytes_before
+            .add(msg.buf_len() as u64);
+
+        try_compress_and_encrypt(
+            self.data_compress_algo,
+            &self.encryptor,
+            &mut msg,
+            self.is_secure_mode_enabled,
+        )
+        .await?;
+
+        self.counters
+            .compress_tx_bytes_after
+            .add(msg.buf_len() as u64);
+
+        if self.is_secure_mode_enabled {
+            let Some(session) = self
+                .relay_peer_map
+                .ensure_session(dst_peer_id, NextHopPolicy::LeastHop)
+                .await?
+            else {
+                // Handshake in progress: drop this lossy datagram instead of buffering via OSPF.
+                return Ok(());
+            };
+            msg.for_each_packet_mut(|packet| packet.peer_session = Some(session.clone()));
+        }
+
+        let packet_type = msg.peer_manager_header().unwrap().packet_type;
+        let msg_len = msg.batch_buf_len() as u64;
+        let packet_count = msg.batch_len() as u64;
+        let result = if self.peers.has_peer(relay_peer_id) {
+            self.peers.send_msg_directly(msg, relay_peer_id).await
+        } else if self.foreign_network_client.has_next_hop(relay_peer_id) {
+            self.foreign_network_client
+                .send_msg(msg, relay_peer_id)
+                .await
+        } else {
+            Err(Error::RouteError(None))
+        };
+        if result.is_ok() {
+            self.counters.self_tx_bytes.add(msg_len);
+            self.counters.self_tx_packets.add(packet_count);
+            self.traffic_metrics
+                .record_tx_batch(dst_peer_id, packet_type, msg_len, packet_count)
+                .await;
+        }
+        result
+    }
+
     pub async fn get_msg_dst_peer(&self, addr: &IpAddr) -> (Vec<PeerId>, bool) {
         match addr {
             IpAddr::V4(ipv4_addr) => self.get_msg_dst_peer_ipv4(ipv4_addr).await,
@@ -3251,7 +3359,9 @@ impl PeerPacketRouter {
                 tracing::error!(?ret, ?to_peer_id, ?from_peer_id, "forward packet error");
             }
         } else {
-            for packet in ret.into_batch() {
+            let ingress_peer_id = ingress.peer_connection().map(|(sender, _)| sender);
+            for mut packet in ret.into_batch() {
+                packet.ingress_peer_id = ingress_peer_id;
                 self.handle_local_packet(packet).await;
             }
         }

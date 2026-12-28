@@ -5,6 +5,7 @@ use easytier::instance::factory::{NativeCoreInstance, create_native_instance};
 use easytier::proto::common::SecureModeConfig;
 use easytier_core::config::normalize_secure_mode_config;
 use easytier_core::config::toml::{ConfigLoader, NetworkIdentity, PeerConfig, TomlConfig};
+use easytier_core::peers::peer_manager::DirectPeerKey;
 use raw_udp_bridge::{Event, Filter};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -20,6 +21,8 @@ pub struct Config {
     pub room_secret: String,
     pub hostname: String,
     pub peers: Vec<String>,
+    #[serde(default)]
+    pub relay_peer: Option<String>,
     pub host_udp_port: Option<u16>,
     #[serde(default)]
     pub secure_mode: bool,
@@ -38,6 +41,49 @@ fn valid_name(s: &str) -> bool {
         })
 }
 impl Config {
+    fn parse_peer(&self, peer: &str) -> Result<PeerConfig> {
+        let mut uri = url::Url::parse(peer).map_err(|_| anyhow!("invalid peer address"))?;
+        let is_ws = matches!(uri.scheme(), "ws" | "wss");
+        ensure!(
+            matches!(uri.scheme(), "tcp" | "udp" | "ws" | "wss" | "wg" | "quic")
+                && uri.host().is_some()
+                && uri.port_or_known_default().is_some_and(|p| p != 0)
+                && uri.username().is_empty()
+                && uri.password().is_none()
+                && uri.query().is_none()
+                && (is_ws || uri.path().is_empty()),
+            "invalid peer address"
+        );
+        let peer_public_key = if let Some(fragment) = uri.fragment() {
+            ensure!(self.secure_mode, "pinned peers require secure_mode");
+            let key = fragment
+                .strip_prefix("pubkey=")
+                .ok_or_else(|| anyhow!("invalid peer key fragment"))?;
+            let key_config = SecureModeConfig {
+                local_public_key: Some(key.into()),
+                ..Default::default()
+            };
+            key_config
+                .public_key()
+                .map_err(|_| anyhow!("invalid peer public key"))?;
+            uri.set_fragment(None);
+            key_config.local_public_key
+        } else {
+            None
+        };
+        Ok(PeerConfig {
+            uri,
+            peer_public_key,
+        })
+    }
+
+    pub fn relay_peer_url(&self) -> Result<Option<url::Url>> {
+        self.relay_peer
+            .as_deref()
+            .map(|raw| self.parse_peer(raw).map(|p| p.uri))
+            .transpose()
+    }
+
     pub fn native(&self) -> Result<TomlConfig> {
         ensure!(
             valid_name(&self.hostname)
@@ -73,45 +119,28 @@ impl Config {
         config.set_listeners(vec!["tcp://0.0.0.0:0".parse()?, "udp://0.0.0.0:0".parse()?]);
         let mut peers = Vec::new();
         for peer in &self.peers {
-            let mut uri = url::Url::parse(peer).map_err(|_| anyhow!("invalid peer address"))?;
-            let is_ws = matches!(uri.scheme(), "ws" | "wss");
-            ensure!(
-                matches!(uri.scheme(), "tcp" | "udp" | "ws" | "wss" | "wg" | "quic")
-                    && uri.host().is_some()
-                    && uri.port_or_known_default().is_some_and(|p| p != 0)
-                    && uri.username().is_empty()
-                    && uri.password().is_none()
-                    && uri.query().is_none()
-                    && (is_ws || uri.path().is_empty()),
-                "invalid peer address"
-            );
-            let peer_public_key = if let Some(fragment) = uri.fragment() {
-                ensure!(self.secure_mode, "pinned peers require secure_mode");
-                let key = fragment
-                    .strip_prefix("pubkey=")
-                    .ok_or_else(|| anyhow!("invalid peer key fragment"))?;
-                let key_config = SecureModeConfig {
-                    local_public_key: Some(key.into()),
-                    ..Default::default()
-                };
-                key_config
-                    .public_key()
-                    .map_err(|_| anyhow!("invalid peer public key"))?;
-                uri.set_fragment(None);
-                key_config.local_public_key
-            } else {
-                None
-            };
+            let parsed = self.parse_peer(peer)?;
             ensure!(
                 !peers
                     .iter()
-                    .any(|p: &PeerConfig| p.uri == uri && p.peer_public_key != peer_public_key),
+                    .any(|p: &PeerConfig| p.uri == parsed.uri
+                        && p.peer_public_key != parsed.peer_public_key),
                 "conflicting pins for peer address"
             );
-            peers.push(PeerConfig {
-                uri,
-                peer_public_key,
-            });
+            peers.push(parsed);
+        }
+        if let Some(relay_raw) = self.relay_peer.as_deref() {
+            let relay = self.parse_peer(relay_raw)?;
+            ensure!(
+                !peers
+                    .iter()
+                    .any(|p: &PeerConfig| p.uri == relay.uri
+                        && p.peer_public_key != relay.peer_public_key),
+                "conflicting pins for peer address"
+            );
+            if !peers.iter().any(|p: &PeerConfig| p.uri == relay.uri) {
+                peers.push(relay);
+            }
         }
         config.set_peers(peers);
         Ok(config)
@@ -128,12 +157,21 @@ fn transport_kind(kind: &str) -> Option<&'static str> {
 pub struct Room {
     pub instance: Arc<NativeCoreInstance>,
     hostname: String,
+    relay_peer: Option<url::Url>,
     tx: mpsc::Sender<Event>,
     stop: oneshot::Sender<()>,
     task: JoinHandle<()>,
 }
 impl Room {
     pub async fn open(config: TomlConfig, port: Option<u16>) -> Result<Self> {
+        Self::open_with_relay(config, port, None).await
+    }
+
+    pub async fn open_with_relay(
+        config: TomlConfig,
+        port: Option<u16>,
+        relay_peer: Option<url::Url>,
+    ) -> Result<Self> {
         let hostname = config.get_hostname();
         let instance = create_native_instance(config)?;
         let (tx, rx) = mpsc::channel(256);
@@ -147,6 +185,7 @@ impl Room {
             instance.peer_manager().clone(),
             hostname.clone(),
             port,
+            relay_peer.clone(),
             tx.clone(),
             rx,
             done,
@@ -154,6 +193,7 @@ impl Room {
         Ok(Self {
             instance,
             hostname,
+            relay_peer,
             tx,
             stop,
             task,
@@ -180,10 +220,15 @@ impl Room {
             .await
             .map_err(|_| anyhow!("bridge stopped"))?;
         let ports = rx.await?;
+        let mut inbound_ports = Vec::new();
         let mut names = HashMap::new();
         for r in &routes {
             *names.entry(&r.hostname).or_insert(0) += 1;
         }
+        let relay_id = self
+            .relay_peer
+            .as_ref()
+            .and_then(|u| pm.peer_id_by_client_url(u));
         let mut peers = Vec::new();
         for r in &routes {
             if !valid_name(&r.hostname) || r.peer_id == pm.my_peer_id() {
@@ -206,13 +251,40 @@ impl Room {
                 .and_then(|c| c.stats.as_ref())
                 .filter(|s| s.latency_us > 0)
                 .map(|s| s.latency_us as f64 / 1000.0);
-            peers.push(json!({"hostname":r.hostname,"peer_id":r.peer_id,"direct":conn.is_some(),
+            let transport = conn
+                .as_ref()
+                .and_then(|c| c.tunnel.as_ref())
+                .and_then(|t| transport_kind(&t.tunnel_type));
+            let relayed = transport.is_none()
+                && unique
+                && relay_id.is_some_and(|rid| {
+                    pm.unique_relayed_peer(DirectPeerKey::Id(r.peer_id), rid, |n| {
+                        n != self.hostname && valid_name(n)
+                    })
+                    .is_some()
+                });
+            let path_kind = match transport {
+                Some("udp") => "direct_udp",
+                Some("tcp") => "direct_tcp",
+                _ if relayed => "self_hosted_relay",
+                _ => "discovery_only",
+            };
+            peers.push(json!({"hostname":r.hostname,"peer_id":r.peer_id,"direct":transport.is_some(),"path_kind":path_kind,
                 "tunnel_type":conn.as_ref().and_then(|c|c.tunnel.as_ref()).map(|t|&t.tunnel_type),
-                "transport":conn.as_ref().and_then(|c| c.tunnel.as_ref()).and_then(|t| transport_kind(&t.tunnel_type)),
+                "transport":transport,
                 "latency_ms":latency,
-                "loss_rate":conn.as_ref().filter(|c|latency.is_some() || c.loss_rate>0.0).map(|c|c.loss_rate),"local_udp_port":ports.get(&r.hostname).filter(|_|unique)}));
+                "loss_rate":conn.as_ref().filter(|c|latency.is_some() || c.loss_rate>0.0).map(|c|c.loss_rate),"local_udp_port":ports.forwards.get(&r.hostname).filter(|_|unique)}));
+            if let Some(sockets) = ports.inbound.get(&r.peer_id) {
+                inbound_ports.extend(sockets.iter().map(|port| {
+                    json!({
+                        "port":port,"hostname":r.hostname,"peer_id":r.peer_id,"path_kind":path_kind
+                    })
+                }));
+            }
         }
-        Ok(json!({"running":true,"error":null,"self_peer_id":pm.my_peer_id(),"peers":peers}))
+        Ok(
+            json!({"running":true,"error":null,"self_peer_id":pm.my_peer_id(),"peers":peers,"inbound_ports":inbound_ports}),
+        )
     }
     pub async fn stop(self) -> Result<()> {
         let _ = self.stop.send(());
@@ -242,7 +314,14 @@ impl Engine {
                 return Err(e);
             }
         };
-        let room = match Room::open(native_cfg, c.host_udp_port).await {
+        let relay_url = match c.relay_peer_url() {
+            Ok(url) => url,
+            Err(e) => {
+                self.error = Some(format!("config: {e:#}"));
+                return Err(e);
+            }
+        };
+        let room = match Room::open_with_relay(native_cfg, c.host_udp_port, relay_url).await {
             Ok(room) => room,
             Err(e) => {
                 self.error = Some(format!("open: {e:#}"));
@@ -270,7 +349,9 @@ impl Engine {
     pub async fn status(&self) -> Result<Value> {
         match &self.room {
             Some(r) => r.status().await,
-            None => Ok(json!({"running":false,"error":self.error,"self_peer_id":null,"peers":[]})),
+            None => Ok(
+                json!({"running":false,"error":self.error,"self_peer_id":null,"peers":[],"inbound_ports":[]}),
+            ),
         }
     }
 }
@@ -285,6 +366,7 @@ mod tests {
             room_secret: "test-secret".into(),
             hostname: format!("rc-{:064x}", 1u32),
             peers: peers.iter().map(|s| (*s).into()).collect(),
+            relay_peer: None,
             host_udp_port: None,
             secure_mode: false,
             enable_ipv6: true,
@@ -362,6 +444,35 @@ mod tests {
             c.peers = vec![format!("{addr}#{fragment}")];
             assert!(c.native().is_err());
         }
+    }
+
+    #[test]
+    fn relay_peer_validates_and_appends_without_conflicting_pins() {
+        let mut c = config_with_peers(&[]);
+        c.relay_peer = Some("tcp://127.0.0.1:11010".into());
+        let native = c.native().unwrap();
+        assert_eq!(native.get_peers().len(), 1);
+        assert_eq!(native.get_peers()[0].uri.as_str(), "tcp://127.0.0.1:11010");
+        assert!(native.get_flags().disable_relay_data);
+        assert!(native.get_flags().relay_network_whitelist.is_empty());
+
+        // Same URI already in peers is not duplicated.
+        c.peers = vec!["tcp://127.0.0.1:11010".into()];
+        assert_eq!(c.native().unwrap().get_peers().len(), 1);
+
+        // Conflicting pubkey pin between peers and relay_peer is rejected.
+        c.secure_mode = true;
+        let mut key_src = config_with_peers(&[]);
+        key_src.secure_mode = true;
+        let key = key_src
+            .native()
+            .unwrap()
+            .get_secure_mode()
+            .unwrap()
+            .local_public_key
+            .unwrap();
+        c.relay_peer = Some(format!("tcp://127.0.0.1:11010#pubkey={key}"));
+        assert!(c.native().is_err());
     }
 
     #[test]

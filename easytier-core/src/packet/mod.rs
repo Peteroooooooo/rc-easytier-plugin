@@ -575,6 +575,8 @@ pub struct ZCPacket {
     batch: Option<Box<Vec<ZCPacket>>>,
     /// A locally selected relay session; encryption is deferred to the writer.
     pub(crate) peer_session: Option<std::sync::Arc<PeerSession>>,
+    /// Direct-hop peer that delivered this packet to us; local metadata only.
+    pub(crate) ingress_peer_id: Option<crate::config::PeerId>,
 }
 
 impl std::fmt::Debug for ZCPacket {
@@ -665,6 +667,7 @@ impl ZCPacket {
             flow_hash: None,
             batch: None,
             peer_session: None,
+            ingress_peer_id: None,
         }
     }
 
@@ -675,7 +678,12 @@ impl ZCPacket {
             flow_hash: None,
             batch: None,
             peer_session: None,
+            ingress_peer_id: None,
         }
+    }
+
+    pub fn ingress_peer_id(&self) -> Option<crate::config::PeerId> {
+        self.ingress_peer_id
     }
 
     pub fn new_with_payload(payload: &[u8]) -> Self {

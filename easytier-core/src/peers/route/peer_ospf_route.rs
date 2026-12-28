@@ -4379,6 +4379,41 @@ impl PeerRoute {
         (self.is_one_hop_to(id) && names.get(name) == Some(&Some(id)) && accept(name)).then_some(id)
     }
 
+    pub(crate) fn unique_two_hop_peer_via(
+        &self,
+        key: crate::peers::peer_manager::DirectPeerKey<'_>,
+        relay_peer_id: PeerId,
+        accept: impl FnOnce(&str) -> bool,
+    ) -> Option<PeerId> {
+        use crate::peers::peer_manager::DirectPeerKey;
+        let names = self.service_impl.unique_names.read();
+        let table = &self.service_impl.route_table;
+        let id = match key {
+            DirectPeerKey::Hostname(name) => (*names.get(name)?)?,
+            DirectPeerKey::Id(id) => id,
+        };
+        if id == relay_peer_id {
+            return None;
+        }
+        let info = table.peer_infos.get(&id)?;
+        let name = info.hostname.as_deref()?;
+        if names.get(name) != Some(&Some(id)) || !accept(name) {
+            return None;
+        }
+        let has_direct_edge = self
+            .service_impl
+            .synced_route_info
+            .conn_map
+            .read()
+            .get(&relay_peer_id)
+            .is_some_and(|entry| entry.connected_peers.contains(&id));
+        let routed_via = table
+            .next_hop_map
+            .get(&id)
+            .is_some_and(|hop| hop.path_len == 2 && hop.next_hop_peer_id == relay_peer_id);
+        (has_direct_edge || routed_via).then_some(id)
+    }
+
     pub(crate) async fn withdraw_self_conn_info(&self) -> bool {
         if self.service_impl.stopped.load(Ordering::Acquire) {
             return true;
