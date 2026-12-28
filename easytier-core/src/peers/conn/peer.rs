@@ -365,6 +365,17 @@ impl Peer {
         ret
     }
 
+    /// Returns the connection currently selected by the data plane.
+    ///
+    /// Status consumers must use this instead of ranking the connection list
+    /// themselves. The default connection is shared with packet delivery and
+    /// may change as measured latency and liveness change.
+    pub fn selected_conn_info(&self) -> Option<PeerConnInfo> {
+        self.select_conn()
+            .map(|conn| conn.get_conn_info())
+            .filter(|info| !info.is_closed)
+    }
+
     pub fn has_live_conns(&self) -> bool {
         if self
             .default_conn

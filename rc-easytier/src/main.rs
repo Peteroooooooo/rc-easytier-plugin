@@ -96,7 +96,11 @@ fn main() -> Result<()> {
                         _ => anyhow::bail!("unknown command"),
                     })
                 })
-                .unwrap_or_else(|_| json!({"id":id,"ok":false,"error":"request failed"}));
+                .unwrap_or_else(|error| {
+                    let message = format!("{error:#}");
+                    eprintln!("rc-easytier request {id:?} failed: {message}");
+                    json!({"id":id,"ok":false,"error":message})
+                });
             writeln!(output, "{res}")?;
             output.flush()?;
         }

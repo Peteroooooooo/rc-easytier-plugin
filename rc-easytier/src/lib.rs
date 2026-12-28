@@ -117,11 +117,10 @@ impl Config {
         Ok(config)
     }
 }
-fn transport(kind: &str) -> Option<(u8, &'static str)> {
+fn transport_kind(kind: &str) -> Option<&'static str> {
     match kind {
-        "udp" => Some((0, "udp")),
-        "wg" | "quic" => Some((1, "udp")),
-        "tcp" | "ws" | "wss" => Some((2, "tcp")),
+        "udp" | "wg" | "quic" => Some("udp"),
+        "tcp" | "ws" | "wss" => Some("tcp"),
         _ => None,
     }
 }
@@ -191,22 +190,15 @@ impl Room {
                 continue;
             }
             let unique = names[&r.hostname] == 1 && r.hostname != self.hostname;
-            let mut conn = None;
-            if unique
+            let conn = if unique
                 && r.cost == 1
                 && r.next_hop_peer_id == r.peer_id
                 && let Some(peer) = pm.get_peer_map().get_peer_by_id(r.peer_id)
             {
-                let conns = peer.list_peer_conns().await;
-                conn = conns
-                    .into_iter()
-                    .filter_map(|c| {
-                        let (rank, _) = transport(&c.tunnel.as_ref()?.tunnel_type)?;
-                        Some((rank, c))
-                    })
-                    .min_by_key(|(rank, _)| *rank)
-                    .map(|(_, c)| c);
-            }
+                peer.selected_conn_info()
+            } else {
+                None
+            };
             // An empty RTT window is reported as zero by EasyTier. Loss also
             // starts at zero before the first completed probe.
             let latency = conn
@@ -216,7 +208,7 @@ impl Room {
                 .map(|s| s.latency_us as f64 / 1000.0);
             peers.push(json!({"hostname":r.hostname,"peer_id":r.peer_id,"direct":conn.is_some(),
                 "tunnel_type":conn.as_ref().and_then(|c|c.tunnel.as_ref()).map(|t|&t.tunnel_type),
-                "transport":conn.as_ref().and_then(|c| c.tunnel.as_ref()).and_then(|t| transport(&t.tunnel_type)).map(|(_, kind)| kind),
+                "transport":conn.as_ref().and_then(|c| c.tunnel.as_ref()).and_then(|t| transport_kind(&t.tunnel_type)),
                 "latency_ms":latency,
                 "loss_rate":conn.as_ref().filter(|c|latency.is_some() || c.loss_rate>0.0).map(|c|c.loss_rate),"local_udp_port":ports.get(&r.hostname).filter(|_|unique)}));
         }
@@ -317,11 +309,12 @@ mod tests {
     }
 
     #[test]
-    fn status_prefers_actual_udp_then_other_datagram_connections() {
-        let rank = |s| transport(s).unwrap().0;
-        assert!(rank("udp") < rank("quic"));
-        assert!(rank("wg") < rank("tcp"));
-        assert_eq!(transport("ring"), None);
+    fn status_transport_kind_preserves_plugin_wire_labels() {
+        assert_eq!(transport_kind("udp"), Some("udp"));
+        assert_eq!(transport_kind("quic"), Some("udp"));
+        assert_eq!(transport_kind("wg"), Some("udp"));
+        assert_eq!(transport_kind("tcp"), Some("tcp"));
+        assert_eq!(transport_kind("ring"), None);
     }
 
     #[test]
